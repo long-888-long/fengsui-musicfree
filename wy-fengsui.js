@@ -160,6 +160,21 @@ const BR_MAP = {
   super: 999000, // FLAC 无损
 };
 
+const Q_RANK = { low: 0, standard: 1, high: 2, super: 3 };
+
+/**
+ * 中转实际给的码率 → 音质档位（中转常只给 128k，低于所要档位时
+ * 如实告诉宿主实际档位，不冒充高音质；2026-12-09 v0.2.5 新增）。
+ */
+function brToQuality(br) {
+  const b = Number(br) || 0;
+  if (b >= 999000) return "super";
+  if (b >= 320000) return "high";
+  if (b >= 192000) return "standard";
+  if (b > 0) return "low";
+  return null;
+}
+
 /**
  * 把网易云返回的歌曲对象归一化成 MusicFree 通用结构
  * 注意：网易云用 _songId 字段保留原始 id，避免被宿主转换
@@ -466,11 +481,12 @@ async function verifyRelayAudioUrl(url, size, br, durationSec, quality, requeste
   const dur = Number(durationSec) || 0;
   const knownSize = Number(size) || 0;
   const knownBr = Number(br) || 0;
-  const highQ = quality === "high" || quality === "super";
   if (knownSize > 0) {
     if (!passesSizeFloor(knownSize, dur)) return false;
-    // 体积比对的码率：高音质时按所要档位算（防低码冒充），否则按中转给的码率算
-    const checkBr = highQ && requestedBr > knownBr ? requestedBr : knownBr;
+    // 体积比对按中转实际给的码率算（防试听冒充整首），不按所要档位算：
+    // 中转常只给 128k，拿 320k 去算会把整首 128k 也误判成试听拒掉
+    // （2026-12-09 实测：免费歌董小姐 128k/4.4MB 被旧算法拒掉报无音源）。
+    const checkBr = knownBr > 0 ? knownBr : requestedBr;
     if (dur > 0 && checkBr > 0) {
       const expected = (dur * checkBr) / 8;
       if (knownSize < expected * 0.6) return false;
@@ -481,9 +497,11 @@ async function verifyRelayAudioUrl(url, size, br, durationSec, quality, requeste
   const len = await probeAudioSize(url);
   if (!len) return true;
   if (!passesSizeFloor(len, dur)) return false;
-  if (highQ && dur > 0 && requestedBr > 0) {
-    const expected = (dur * requestedBr) / 8;
-    if (len < expected * 0.6) return false;
+  // 探针无码率可认时按“隐含码率”判：文件大小按全长折算低于 48kbps，
+  // 说明只是个短试听，不是一首完整的歌（128k 整首折算约 128kbps）。
+  if (dur > 0) {
+    const impliedBr = (len * 8) / dur;
+    if (impliedBr < 48000) return false;
   }
   return true;
 }
@@ -682,7 +700,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.2.4",
+  version: "0.2.5",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（原版中转 + 评论补全，仅供个人使用）",
   primaryKey: ["id"],
@@ -926,7 +944,11 @@ module.exports = {
             br
           );
           if (!ok) return null;
-          return { url, headers };
+          // 中转实际码率低于所要档位时，如实返回实际档位（不冒充高音质）
+          const res = { url, headers };
+          const aq = brToQuality(item.br);
+          if (aq && Q_RANK[aq] < (Q_RANK[quality] ?? 2)) res.quality = aq;
+          return res;
         } catch (e) {
           return null;
         }
