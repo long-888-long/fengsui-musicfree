@@ -1,5 +1,5 @@
 /**
- * qq.js — 风誰·QQ音乐 插件（风誰制作 · 二开专用版 v0.7.4）
+ * qq.js — 风誰·QQ音乐 插件（风誰制作 · 二开专用版 v0.7.6）
  * ------------------------------------------------------------------
  * 风誰制作，仅供个人使用。
  * 本插件是在 Z·QQ音乐原版（wenshao 原作，Super Z 反编译）基础上
@@ -159,6 +159,25 @@
  *   1. 瘦身：删 Meting 死代码（METING_API + resolveMetingQQUrl，
  *      调用早已删掉，只剩定义）；过时的“再走 Meting”注释同步改掉。
  *   2. 验过：搜索输出无 HTML 实体，故 he.decode 不适用，不做。
+ * v0.7.5 改动（2026-12-09，小更新，升第三位；提速）：
+ *   1. 搜索并行抢：中转与官方同时发，谁先带数据用谁；官方超时
+ *      12s→5s，中转 10s 不变；排序、去重、格式化、官方合并逻辑不变。
+ *   2. 播放：发中转的同时启动 74520 登录（已登录复用会话），
+ *      中转失败时解析不用再等登录；链路仍为中转 1 次 → 74520。
+ *   3. 扩展（T1/T2/T4）：播放腿竞速——中转立即开火，74520 设
+ *      700ms hedge，第一条带有效 URL 的胜出，全局 deadline 8s；
+ *      中转 URL 先过试听黑名单（中转只回 URL 字符串、无 size 元数据，
+ *      体积下限/探针无数据可验）；已验过的整首链接缓存 5 分钟
+ *      （键=平台:歌 ID:音质），同歌同音质同时只取一次。
+ * v0.7.6 改动（2026-12-09，小更新，升第三位；QQ 直连快路）：
+ *   1. 播放新增第一条腿：QQ 官方 vkey 直连（椰子“QQ官方vkey”同款机制，
+ *      POST musicu.fcg，module vkey.GetVkeyServer，method CgiGetVkey，
+ *      文件名 = 前缀 + strMediaMid + 后缀），与中转同时开火，第一条验过
+ *      是整首的胜出；匿名回空 purl（result 104003）时返回 null，不阻塞
+ *      中转/74520。无第三方端点、无硬编码 key。
+ *   2. 文件名必须用 strMediaMid：搜索结果常只给 songmid（mediaId==songmid），
+ *      此时先调官方 fcg_play_single_song 取 file.media_mid（带缓存），
+ *      取不到再用 songmid 兜底。
  *
  */
 
@@ -184,6 +203,18 @@ const QUALITY_MAP = {
   high: "320",
   standard: "128",
   low: "m4a",
+};
+
+/**
+ * QQ 官方 vkey 直连的文件名配置（v0.7.6 新增，椰子 TX_FILE_CONFIG 同款）：
+ * 文件名 = 前缀 + strMediaMid + 后缀；无 mediaMid 时用 songmid 代。
+ * low 档 vkey 无 m4a 文件码，用 128k（M500.mp3）兜底。
+ */
+const VKEY_FILE_CONFIG = {
+  low: { s: "M500", e: ".mp3" },
+  standard: { s: "M500", e: ".mp3" },
+  high: { s: "M800", e: ".mp3" },
+  super: { s: "F000", e: ".flac" },
 };
 
 /**
@@ -1040,6 +1071,123 @@ async function fetchQQTranslation(songmid) {
 }
 
 /**
+ * 取 QQ 歌曲的 strMediaMid（v0.7.6 新增，vkey 文件名要用它）
+ *
+ * 搜索结果里的 mediaId 常常就是 songmid 本身（官方搜索不带 strMediaMid），
+ * 而 vkey 文件名必须用 strMediaMid，用 songmid 会 fnameHitCache_404。
+ * 此时调官方 fcg_play_single_song 取 file.media_mid（getMusicInfo 同款接口），
+ * 带内存缓存（上限 200 条）；取不到就返回 ""，调用方用 songmid 兜底。
+ * @param {string} songmid QQ songmid
+ * @returns {Promise<string>} strMediaMid，取不到为空串
+ */
+const qqMediaMidCache = new Map();
+async function resolveQQMediaMid(songmid) {
+  if (!songmid) return "";
+  if (qqMediaMidCache.has(songmid)) return qqMediaMidCache.get(songmid);
+  let mid = "";
+  try {
+    const response = await axios.get(
+      "https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg",
+      {
+        params: { songmid, format: "json" },
+        headers: { Referer: "https://y.qq.com/", "User-Agent": UA },
+        timeout: 5000,
+      }
+    );
+    const d =
+      response.data && response.data.data && response.data.data[0];
+    mid = (d && d.file && d.file.media_mid) || "";
+  } catch (e) {
+    mid = "";
+  }
+  if (qqMediaMidCache.size >= 200) {
+    qqMediaMidCache.delete(qqMediaMidCache.keys().next().value);
+  }
+  qqMediaMidCache.set(songmid, mid);
+  return mid;
+}
+
+/**
+ * QQ 官方 vkey 直连取播放地址（v0.7.6 新增）
+ *
+ * 机制来自 LX 音源调研·椰子“QQ官方vkey”（musicu.fcg 同一接口族，
+ * 与本文件歌词翻译用的 PlayLyricInfo 同源，只差一个 module）：
+ * POST musicu.fcg，module vkey.GetVkeyServer，method CgiGetVkey，
+ * param filename=[前缀 + strMediaMid + 后缀]、guid（32 位随机 hex）、
+ * songmid、songtype=[0]、uin=0、loginflag=0、loginType=0、platform='20'；
+ * 返回 sip[] + midurlinfo[0].purl，拼成直链；purl 为空即无权限。
+ * 匿名（uin 0、无 Cookie）下部分歌曲/部分 IP 回空 purl（result 104003），
+ * 属正常失败，返回 null 走中转/74520，不抛错、不阻塞。
+ * 试听用 isTrialAudioUrl 拦截（RS01/RS02 的 60 秒试听）。
+ * @param {string} songmid QQ songmid
+ * @param {string} mediaMid strMediaMid（无则用 songmid 代）
+ * @param {string} quality 宿主音质档位（low/standard/high/super）
+ * @returns {Promise<{url: string, headers: object} | null>}
+ */
+async function fetchQQVkeyUrl(songmid, mediaMid, quality) {
+  const fileInfo = VKEY_FILE_CONFIG[quality] || VKEY_FILE_CONFIG.high;
+  // 文件名必须用 strMediaMid；搜索结果常只给 songmid（mediaId==songmid），
+  // 此时先调 fcg_play_single_song 取一次（带缓存），取不到再用 songmid 兜底
+  let mid = String(mediaMid || "").trim();
+  if (!mid || mid === songmid) {
+    mid = (await resolveQQMediaMid(songmid)) || String(songmid || "").trim();
+  }
+  if (!songmid || !mid) return null;
+  const file = fileInfo.s + mid + fileInfo.e;
+  let guid = "";
+  const hex = "0123456789abcdef";
+  for (let i = 0; i < 32; i++) guid += hex[Math.floor(Math.random() * 16)];
+  try {
+    const resp = await axios.post(
+      MUSICU_URL,
+      {
+        req_0: {
+          module: "vkey.GetVkeyServer",
+          method: "CgiGetVkey",
+          param: {
+            filename: [file],
+            guid,
+            songmid: [songmid],
+            songtype: [0],
+            uin: "0",
+            loginflag: 0,
+            loginType: 0,
+            platform: "20",
+          },
+        },
+        loginUin: "0",
+        comm: { uin: "0", format: "json", ct: 24, cv: 0 },
+      },
+      {
+        headers: {
+          "Content-Type": "application/json",
+          Referer: "https://y.qq.com/",
+          "User-Agent": UA,
+        },
+        timeout: 5000,
+      }
+    );
+    const data =
+      resp && resp.data && resp.data.req_0 && resp.data.req_0.data;
+    const info = data && data.midurlinfo && data.midurlinfo[0];
+    const purl = info && info.purl;
+    if (!purl || typeof purl !== "string") return null;
+    const sip =
+      data.sip && data.sip.length
+        ? data.sip
+        : ["https://dl.stream.qqmusic.qq.com/"];
+    const full = sip[0] + purl;
+    if (isTrialAudioUrl(full)) return null;
+    return {
+      url: full,
+      headers: { Referer: "https://y.qq.com/", "User-Agent": UA },
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
  * 带重试的 callApi（v0.5.7 新增）
  * 中转站多个接口（songlist、top/category、top、album/songs、
  * songlist/category、songlist/list）间歇性返回 result=100 但 data
@@ -1072,6 +1220,130 @@ async function callApiRetry(path, params, timeout, hasData) {
     }
   }
   return last || { result: 100, data: {} };
+}
+
+/**
+ * 并行抢答（v0.7.5 提速）：多个搜索候选并行跑，第一个带数据的胜出；
+ * 都没数据时取第一个成功（哪怕空）的结果；全失败返回 null。
+ * 每个候选是返回“已格式化结果对象 | null”的 promise；失败或空都算 null。
+ * @param {Array<Promise<object|null>>} candidates
+ * @returns {Promise<object|null>}
+ */
+function raceFirstWithData(candidates) {
+  return new Promise((resolve) => {
+    if (!candidates || !candidates.length) return resolve(null);
+    let pending = candidates.length;
+    let firstEmpty = undefined;
+    let done = false;
+    candidates.forEach((p) => {
+      Promise.resolve(p).then(
+        (v) => {
+          if (done) return;
+          if (v && Array.isArray(v.data) && v.data.length) {
+            done = true;
+            resolve(v);
+          } else {
+            if (firstEmpty === undefined) firstEmpty = v || null;
+            pending -= 1;
+            if (pending === 0) resolve(firstEmpty === undefined ? null : firstEmpty);
+          }
+        },
+        () => {
+          if (done) return;
+          pending -= 1;
+          if (pending === 0) resolve(firstEmpty === undefined ? null : firstEmpty);
+        }
+      );
+    });
+  });
+}
+
+/**
+ * URL 试听特征黑名单（T2，零成本，先做）：命中任一特征即判为试听/非音频，
+ * 直接拒掉，不花一次请求。特征来自 LX 音源调研（栖弦 isTrialUrl /
+ * 椰子 isTxTrialUrl）。QQ 中转只回 URL 字符串、无 size 元数据，故本文件
+ * 只做黑名单这一件（体积下限/探针无数据可验）。
+ * @param {string} url 播放直链
+ * @returns {boolean} 是试听/可疑返回 true
+ */
+function isTrialAudioUrl(url) {
+  if (!url || typeof url !== "string") return true;
+  return /(?:music\.163\.com\/song\/media\/outer\/url|\/outer\/url|fcg_pyq_play|RS0[12][^\/]*\.(?:mp3|flac|m4a|aac)|trial|试听|audition|preview|free[\s_-]*trial|_30\.|30s\.|short\.|cdn-img\.gitcode\.com)/i.test(url);
+}
+
+/**
+ * 播放腿竞速（T1）：多条腿并行，第一条带有效 URL 的胜出；全局 deadline
+ * 内都没胜出返回 null。失败/空腿不阻塞其它腿。
+ * @param {Array<Promise<object|null>>} legs 每条腿返回 {url, headers} 或 null
+ * @param {number} deadlineMs 全局 deadline（毫秒）
+ * @returns {Promise<object|null>}
+ */
+function raceMediaLegs(legs, deadlineMs) {
+  return new Promise((resolve) => {
+    if (!legs || !legs.length) return resolve(null);
+    let pending = legs.length;
+    let done = false;
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        resolve(null);
+      }
+    }, deadlineMs);
+    legs.forEach((p) => {
+      Promise.resolve(p).then(
+        (v) => {
+          if (done) return;
+          if (v && v.url) {
+            done = true;
+            clearTimeout(timer);
+            resolve(v);
+          } else {
+            pending -= 1;
+            if (pending === 0) {
+              done = true;
+              clearTimeout(timer);
+              resolve(null);
+            }
+          }
+        },
+        () => {
+          if (done) return;
+          pending -= 1;
+          if (pending === 0) {
+            done = true;
+            clearTimeout(timer);
+            resolve(null);
+          }
+        }
+      );
+    });
+  });
+}
+
+// ---- 取链缓存 + 在途去重（T4）----
+// 只缓存已验过是整首的链接；TTL 5 分钟；键 = 平台:歌 ID:音质；
+// 同一首歌同一音质同时只取一次（挂同一 Promise）。
+const MEDIA_URL_CACHE_TTL = 5 * 60 * 1000;
+const MEDIA_URL_CACHE_MAX = 100;
+const mediaUrlCache = new Map();
+const mediaInflight = new Map();
+
+function getCachedMediaUrl(key) {
+  const hit = mediaUrlCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    mediaUrlCache.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function setCachedMediaUrl(key, value) {
+  if (mediaUrlCache.size >= MEDIA_URL_CACHE_MAX) {
+    const oldest = mediaUrlCache.keys().next().value;
+    if (oldest !== undefined) mediaUrlCache.delete(oldest);
+  }
+  mediaUrlCache.set(key, { value, expiresAt: Date.now() + MEDIA_URL_CACHE_TTL });
 }
 
 // QQ 官方搜索直连（v0.5.7 搜索兜底用）
@@ -1134,7 +1406,7 @@ async function searchOfficialQQ(keyword, page, searchType) {
       const resp = await axios.get(QQ_OFFICIAL_SEARCH, {
         params: { format: "json", w: keyword, p: page, n: 20, t: 0 },
         headers: { Referer: "https://y.qq.com/", "User-Agent": UA },
-        timeout: 12000,
+        timeout: 5000,
       });
       const data = (resp.data && resp.data.data) || {};
       const list = (data.song && data.song.list) || [];
@@ -1170,7 +1442,7 @@ async function searchOfficialQQ(keyword, page, searchType) {
     const resp = await axios.get(QQ_OFFICIAL_SEARCH, {
       params: { format: "json", w: keyword, p: page, n: 20, t },
       headers: { Referer: "https://y.qq.com/", "User-Agent": UA },
-      timeout: 12000,
+      timeout: 5000,
     });
     const data = (resp.data && resp.data.data) || {};
     if (t === 0) {
@@ -1596,7 +1868,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.7.4",
+  version: "0.7.6",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -1643,45 +1915,54 @@ module.exports = {
     // v0.5.7：中转失败（网络抛错或 result 非 100）不直接返回空，
     // 落到官方搜索兜底；中转返回空数据时也走兜底（中转间歇空返回）。
     // v0.5.9：中转改走 callApiRetry（歌单搜索无官方接口，重试是唯一兜底）。
-    const body = await callApiRetry(
-      "search",
-      { key: keyword, pageNo: page, pageSize, t },
-      10000,
-      (b) => extractSongList(b).length > 0
-    ).catch(() => null);
-
-    if (body && body.result === 100) {
-      const list = extractSongList(body);
-      let data;
-      if (t === 8) {
-        data = list.map(normalizeAlbum).filter(Boolean);
-      } else if (t === 9) {
-        data = list.map(normalizeArtist).filter(Boolean);
-      } else if (t === 2) {
-        data = list.map(normalizeSheet).filter(Boolean);
-      } else {
-        data = list.map(normalizeSong).filter(Boolean);
-        // v0.5.3：补极少数 albummid 为空导致的空封面
-        await fillMissingCover(data);
-        // v0.5.15/0.5.16：官方搜索合并（补封面 + 补中转漏掉的同名歌）
-        data = await mergeOfficialSearchResults(data, keyword, page);
-        // v0.5.8：原唱重排（与网易云插件同款逻辑）
-        data = rankOriginalsFirst(data, keyword);
+    // v0.7.5：中转与官方并行抢，谁先带数据用谁；中转 10s 不变，官方 12s→5s。
+    // 中转胜出时仍走原有官方合并逻辑（补封面 + 补同名歌）；官方胜出时
+    // 直接用官方结果（已补封面 + 原唱重排），结果、排序、格式化不变。
+    const relayP = (async () => {
+      const body = await callApiRetry(
+        "search",
+        { key: keyword, pageNo: page, pageSize, t },
+        10000,
+        (b) => extractSongList(b).length > 0
+      ).catch(() => null);
+      if (body && body.result === 100) {
+        const list = extractSongList(body);
+        let data;
+        if (t === 8) {
+          data = list.map(normalizeAlbum).filter(Boolean);
+        } else if (t === 9) {
+          data = list.map(normalizeArtist).filter(Boolean);
+        } else if (t === 2) {
+          data = list.map(normalizeSheet).filter(Boolean);
+        } else {
+          data = list.map(normalizeSong).filter(Boolean);
+          // v0.5.3：补极少数 albummid 为空导致的空封面
+          await fillMissingCover(data);
+          // v0.5.15/0.5.16：官方搜索合并（补封面 + 补中转漏掉的同名歌）
+          data = await mergeOfficialSearchResults(data, keyword, page);
+          // v0.5.8：原唱重排（与网易云插件同款逻辑）
+          data = rankOriginalsFirst(data, keyword);
+        }
+        // 中转有数据就用中转；空数据时继续往下走官方兜底
+        if (data.length) {
+          // 原版把 isEnd 写死成 true，只能看到第一页；后端其实返回 total，
+          // 按 total 算是否到底（total 缺失时退化为“本页没拉满即到底”）
+          const total = Number((body.data && body.data.total) || 0);
+          const isEnd =
+            total > 0 ? page * pageSize >= total : data.length < pageSize;
+          return { isEnd, data };
+        }
       }
-      // 中转有数据就用中转；空数据时继续往下走官方兜底
-      if (data.length) {
-        // 原版把 isEnd 写死成 true，只能看到第一页；后端其实返回 total，
-        // 按 total 算是否到底（total 缺失时退化为“本页没拉满即到底”）
-        const total = Number((body.data && body.data.total) || 0);
-        const isEnd =
-          total > 0 ? page * pageSize >= total : data.length < pageSize;
-        return { isEnd, data };
-      }
-    }
-    // 官方搜索兜底（仅单曲/专辑；歌手/歌单返回 null，走下面的空结果）
-    const fb = await searchOfficialQQ(keyword, page, searchType);
-    if (fb) return fb;
-    return { isEnd: true, data: [] };
+      return null;
+    })();
+    const officialP = (async () => {
+      // 官方搜索兜底（仅单曲/专辑；歌手/歌单返回 null，走下面的空结果）
+      const fb = await searchOfficialQQ(keyword, page, searchType);
+      if (fb && Array.isArray(fb.data) && fb.data.length) return fb;
+      return null;
+    })();
+    const won = await raceFirstWithData([relayP, officialP]);
+    return won || { isEnd: true, data: [] };
   },
 
   /**
@@ -1711,42 +1992,96 @@ module.exports = {
     }
 
     const headers = { Referer: "https://y.qq.com/", "User-Agent": UA };
-    // v0.6.2：中转只调 1 次，跟原版一样——通了就秒播，不通立刻走兜底，
-    // 不重试、不等。兜底全部 3 秒超时，整条链最坏 20 秒内一定有结果。
-    // v0.7.4：Meting 已删；链路现为中转 1 次 → 74520 → 抛错。
-    const attempts = [{ base: API, type: qualityCode }];
-    for (let i = 0; i < attempts.length; i++) {
-      const params = {
-        path: "song/url",
-        id: songmid,
-        type: attempts[i].type,
-      };
-      if (mediaId && mediaId !== songmid) {
-        params.mediaId = mediaId;
-      }
-      try {
-        const response = await axios.get(attempts[i].base, {
-          params,
-          timeout: i === 0 ? 8000 : 6000,
-        });
-        const body = response.data;
-        if (body && body.result === 100 && body.data) {
-          return { url: body.data, headers };
+    const cacheKey = "qq:" + songmid + ":" + (quality || "standard");
+
+    // T4：缓存命中直接返回（只缓存已验过是整首的链接）
+    const hit = getCachedMediaUrl(cacheKey);
+    if (hit) return hit;
+    // T4：在途去重——同歌同音质同时只取一次
+    const pending = mediaInflight.get(cacheKey);
+    if (pending) return pending;
+
+    const task = (async () => {
+      // v0.6.2：中转只调 1 次，跟原版一样——通了就秒播，不通立刻走兜底，
+      // 不重试、不等。兜底全部 3 秒超时，整条链最坏 20 秒内一定有结果。
+      // v0.7.4：Meting 已删；链路现为中转 1 次 → 74520 → 抛错。
+      // v0.7.5：发中转的同时启动 74520 登录（已登录复用会话），
+      // hedge 到时解析不用再等登录；无账号时直接返回 false，不发请求、不阻塞。
+      // v0.7.6：新增 vkey 直连腿，与中转同时开火，第一条验过是整首的胜出。
+      dl74520Login().catch(() => {});
+
+      // T1 腿 V：QQ 官方 vkey 直连（v0.7.6 新增），与中转同时开火，
+      // 第一条验过是整首的胜出；匿名回空 purl 时返回 null，不阻塞其它腿
+      const vkeyLeg = (async () => {
+        try {
+          return await fetchQQVkeyUrl(songmid, mediaId, quality);
+        } catch (e) {
+          return null;
         }
-      } catch (e) {
-        // 静默换下一条路
+      })();
+
+      // T1 腿 A：中转 1 次，URL 过试听黑名单才算胜出
+      const relayLeg = (async () => {
+        const params = {
+          path: "song/url",
+          id: songmid,
+          type: qualityCode,
+        };
+        if (mediaId && mediaId !== songmid) {
+          params.mediaId = mediaId;
+        }
+        try {
+          const response = await axios.get(API, {
+            params,
+            timeout: 8000,
+          });
+          const body = response.data;
+          if (body && body.result === 100 && body.data) {
+            if (isTrialAudioUrl(body.data)) return null;
+            return { url: body.data, headers };
+          }
+          return null;
+        } catch (e) {
+          return null;
+        }
+      })();
+
+      // T1 腿 B：74520 解析，700ms hedge——中转若快速回整首则不触发
+      // v0.7.0：74520 解析兜底——本平台拿不到链接时走 74520 解析同平台同首歌
+      // （QQ 付费歌 320k 可解析；不填账号时静默跳过，直接报干净错误）
+      // 已删：Meting（无 VIP 且在退化）、酷狗跨平台（74520 已覆盖同平台 VIP）
+      let hedgeTimer = null;
+      const dlLeg = new Promise((resolve) => {
+        hedgeTimer = setTimeout(async () => {
+          try {
+            const dl = await resolveDl74520Url("qqmusic", songmid, quality, {
+              title: song.title,
+              author: song.artist,
+              mediaMid: mediaId,
+            });
+            resolve(dl || null);
+          } catch (e) {
+            resolve(null);
+          }
+        }, 700);
+      });
+
+      // T1：第一条带有效 URL 的胜出；全局 deadline 8s
+      const winner = await raceMediaLegs([vkeyLeg, relayLeg, dlLeg], 8000);
+      if (hedgeTimer) clearTimeout(hedgeTimer);
+      if (winner && winner.url) {
+        setCachedMediaUrl(cacheKey, winner);
+        return winner;
       }
+      throw new Error("无法获取播放链接，请稍后重试");
+    })();
+
+    mediaInflight.set(cacheKey, task);
+    try {
+      return await task;
+    } finally {
+      mediaInflight.delete(cacheKey);
     }
-    // v0.7.0：74520 解析兜底——本平台拿不到链接时走 74520 解析同平台同首歌
-    // （QQ 付费歌 320k 可解析；不填账号时静默跳过，直接报干净错误）
-    // 已删：Meting（无 VIP 且在退化）、酷狗跨平台（74520 已覆盖同平台 VIP）
-    const dlX = await resolveDl74520Url("qqmusic", songmid, quality, {
-      title: song.title,
-      author: song.artist,
-      mediaMid: mediaId,
-    });
-    if (dlX) return dlX;
-    throw new Error("无法获取播放链接，请稍后重试");
   },
 
   /**

@@ -1,5 +1,5 @@
 /**
- * kg.js — 风誰·酷狗 插件（风誰制作 · 二开专用版 v0.6.3）
+ * kg.js — 风誰·酷狗 插件（风誰制作 · 二开专用版 v0.6.4）
  * ------------------------------------------------------------------
  * 风誰制作，仅供个人使用。
  * 本插件是在 Z·酷狗原版（wenshao 原作，Super Z 反编译）基础上
@@ -94,6 +94,16 @@
  *   1. 补 primaryKey: ["id"]；补 hints（歌单导入粘贴提示）。
  *   2. 验过：上游数据无 HTML 实体、搜索无 formats 字段，
  *      故 he.decode 与 formats 透传不适用，不做。
+ * v0.6.4 改动（2026-12-09，小更新，升第三位；提速）：
+ *   1. 搜歌并行抢：中转与官方 song_search_v2 同时发，谁先带数据用谁；
+ *      官方超时 8s→5s，中转 10s 不变；结果、排序、格式化不变。
+ *   2. 播放：发中转的同时启动 74520 登录（已登录复用会话），
+ *      中转失败时解析不用再等登录；链路仍为中转 1 次 → 74520。
+ *   3. 扩展（T1/T2/T4）：播放腿竞速——中转立即开火，74520 设
+ *      700ms hedge，第一条带有效 URL 的胜出，全局 deadline 8s；
+ *      中转 URL 先过试听黑名单（中转不回 size 元数据，体积下限/
+ *      探针无数据可验）；已验过的整首链接缓存 5 分钟
+ *      （键=平台:歌 ID:音质），同歌同音质同时只取一次。
  *
  */
 
@@ -538,6 +548,130 @@ function normalizeOfficialKugouSpecialSong(raw) {
  * @param {number} page 页码（从 1 开始）
  * @returns {Promise<{isEnd: boolean, data: Array} | null>}
  */
+/**
+ * 并行抢答（v0.6.4 提速）：多个搜索候选并行跑，第一个带数据的胜出；
+ * 都没数据时取第一个成功（哪怕空）的结果；全失败返回 null。
+ * 每个候选是返回“已格式化结果对象 | null”的 promise；失败或空都算 null。
+ * @param {Array<Promise<object|null>>} candidates
+ * @returns {Promise<object|null>}
+ */
+function raceFirstWithData(candidates) {
+  return new Promise((resolve) => {
+    if (!candidates || !candidates.length) return resolve(null);
+    let pending = candidates.length;
+    let firstEmpty = undefined;
+    let done = false;
+    candidates.forEach((p) => {
+      Promise.resolve(p).then(
+        (v) => {
+          if (done) return;
+          if (v && Array.isArray(v.data) && v.data.length) {
+            done = true;
+            resolve(v);
+          } else {
+            if (firstEmpty === undefined) firstEmpty = v || null;
+            pending -= 1;
+            if (pending === 0) resolve(firstEmpty === undefined ? null : firstEmpty);
+          }
+        },
+        () => {
+          if (done) return;
+          pending -= 1;
+          if (pending === 0) resolve(firstEmpty === undefined ? null : firstEmpty);
+        }
+      );
+    });
+  });
+}
+
+/**
+ * URL 试听特征黑名单（T2，零成本，先做）：命中任一特征即判为试听/非音频，
+ * 直接拒掉，不花一次请求。特征来自 LX 音源调研（栖弦 isTrialUrl /
+ * 椰子 isTxTrialUrl）。酷狗中转不回 size 元数据，故本文件只做黑名单这一件
+ * （体积下限/探针无数据可验；中转对 VIP 是直接 404 而不是给试听）。
+ * @param {string} url 播放直链
+ * @returns {boolean} 是试听/可疑返回 true
+ */
+function isTrialAudioUrl(url) {
+  if (!url || typeof url !== "string") return true;
+  return /(?:music\.163\.com\/song\/media\/outer\/url|\/outer\/url|fcg_pyq_play|RS0[12][^\/]*\.(?:mp3|flac|m4a|aac)|trial|试听|audition|preview|free[\s_-]*trial|_30\.|30s\.|short\.|cdn-img\.gitcode\.com)/i.test(url);
+}
+
+/**
+ * 播放腿竞速（T1）：多条腿并行，第一条带有效 URL 的胜出；全局 deadline
+ * 内都没胜出返回 null。失败/空腿不阻塞其它腿。
+ * @param {Array<Promise<object|null>>} legs 每条腿返回 {url, headers} 或 null
+ * @param {number} deadlineMs 全局 deadline（毫秒）
+ * @returns {Promise<object|null>}
+ */
+function raceMediaLegs(legs, deadlineMs) {
+  return new Promise((resolve) => {
+    if (!legs || !legs.length) return resolve(null);
+    let pending = legs.length;
+    let done = false;
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        resolve(null);
+      }
+    }, deadlineMs);
+    legs.forEach((p) => {
+      Promise.resolve(p).then(
+        (v) => {
+          if (done) return;
+          if (v && v.url) {
+            done = true;
+            clearTimeout(timer);
+            resolve(v);
+          } else {
+            pending -= 1;
+            if (pending === 0) {
+              done = true;
+              clearTimeout(timer);
+              resolve(null);
+            }
+          }
+        },
+        () => {
+          if (done) return;
+          pending -= 1;
+          if (pending === 0) {
+            done = true;
+            clearTimeout(timer);
+            resolve(null);
+          }
+        }
+      );
+    });
+  });
+}
+
+// ---- 取链缓存 + 在途去重（T4）----
+// 只缓存已验过是整首的链接；TTL 5 分钟；键 = 平台:歌 ID:音质；
+// 同一首歌同一音质同时只取一次（挂同一 Promise）。
+const MEDIA_URL_CACHE_TTL = 5 * 60 * 1000;
+const MEDIA_URL_CACHE_MAX = 100;
+const mediaUrlCache = new Map();
+const mediaInflight = new Map();
+
+function getCachedMediaUrl(key) {
+  const hit = mediaUrlCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    mediaUrlCache.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function setCachedMediaUrl(key, value) {
+  if (mediaUrlCache.size >= MEDIA_URL_CACHE_MAX) {
+    const oldest = mediaUrlCache.keys().next().value;
+    if (oldest !== undefined) mediaUrlCache.delete(oldest);
+  }
+  mediaUrlCache.set(key, { value, expiresAt: Date.now() + MEDIA_URL_CACHE_TTL });
+}
+
 async function searchOfficialKugouSong(keyword, page) {
   try {
     const response = await axios.get("https://songsearch.kugou.com/song_search_v2", {
@@ -553,7 +687,7 @@ async function searchOfficialKugouSong(keyword, page) {
         iscorrection: 1,
         privilege_filter: 0,
       },
-      timeout: 8000,
+      timeout: 5000,
     });
     const lists = (response.data?.data?.lists) || [];
     const total = Number(response.data?.data?.total || 0);
@@ -1027,7 +1161,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.6.3",
+  version: "0.6.4",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：搜索/多音质播放/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",
@@ -1102,21 +1236,27 @@ module.exports = {
       return { isEnd: true, data: [] };
     }
     // 主路：中转搜索；失败走官方 song_search_v2 兜底（带封面、字段一致）
-    try {
-      const response = await axios.get(API, {
-        params: { msg: keyword, num: 20 },
-        timeout: 10000,
-      });
-      const body = response.data;
-      if (body && body.code === 0 && Array.isArray(body.data) && body.data.length) {
-        return { isEnd: true, data: body.data.map(normalizeSong) };
-      }
-    } catch (e) {
-      // 中转失败，落到官方兜底
-    }
-    const fb = await searchOfficialKugouSong(keyword, page || 1);
-    if (fb) return fb;
-    return { isEnd: true, data: [] };
+    // v0.6.4：中转与官方并行抢，谁先带数据用谁；官方超时 8s→5s，中转 10s 不变
+    const relayP = (async () => {
+      try {
+        const response = await axios.get(API, {
+          params: { msg: keyword, num: 20 },
+          timeout: 10000,
+        });
+        const body = response.data;
+        if (body && body.code === 0 && Array.isArray(body.data) && body.data.length) {
+          return { isEnd: true, data: body.data.map(normalizeSong) };
+        }
+      } catch (e) {}
+      return null;
+    })();
+    const officialP = (async () => {
+      const fb = await searchOfficialKugouSong(keyword, page || 1);
+      if (fb && Array.isArray(fb.data) && fb.data.length) return fb;
+      return null;
+    })();
+    const won = await raceFirstWithData([relayP, officialP]);
+    return won || { isEnd: true, data: [] };
   },
 
   /**
@@ -1124,37 +1264,82 @@ module.exports = {
    * v0.4.8：主路中转（指定音质）→ 重试中转一次 → 降音质 128k → 换 https 中转；
    * 全失败才报干净错误。官方播放接口（getdata/getSongInfo/tracker）实测均不可用，
    * 无官方兜底；中转本身 http/https 双通道 + 音质降级即为兜底。
+   * v0.5.2：中转只调 1 次，不重试、不等。v0.6.4：竞速 + 缓存（T1/T4）——
+   * 中转立即开火，74520 设 700ms hedge，第一条带有效 URL 的胜出，
+   * 全局 deadline 8s；已验过的整首链接缓存 5 分钟，同歌同音质同时只取一次。
+   * 中转 URL 先过试听黑名单（T2）；中转对 VIP 是直接 404 而不是给试听。
    * @param {{id: string}} song    歌曲对象（id 实为酷狗 hash）
    * @param {string}       quality 音质档位
    */
   async getMediaSource(song, quality) {
     const qualityCode = QUALITY_MAP[quality] || "128";
     const headers = { "User-Agent": UA, Referer: "http://www.kugou.com/" };
-    // 依次尝试：中转（指定音质）→ 中转重试 → 中转 128k → https 中转 128k
-    // v0.5.2：中转只调 1 次，跟原版一样，不重试、不等。
-    const attempts = [{ base: API, q: qualityCode }];
-    for (let i = 0; i < attempts.length; i++) {
-      try {
-        const response = await axios.get(attempts[i].base, {
-          params: { id: song.id, quality: attempts[i].q },
-          timeout: i === 0 ? 8000 : 6000,
-        });
-        const body = response.data;
-        if (body && body.code === 0 && body.data && body.data.url) {
-          return { url: body.data.url, headers };
+    const cacheKey = "kg:" + song.id + ":" + (quality || "standard");
+
+    // T4：缓存命中直接返回（只缓存已验过是整首的链接）
+    const hit = getCachedMediaUrl(cacheKey);
+    if (hit) return hit;
+    // T4：在途去重——同歌同音质同时只取一次
+    const pending = mediaInflight.get(cacheKey);
+    if (pending) return pending;
+
+    const task = (async () => {
+      // v0.6.4：发中转的同时启动 74520 登录（已登录复用会话），
+      // hedge 到时解析不用再等登录；无账号时直接返回 false，不发请求、不阻塞。
+      dl74520Login().catch(() => {});
+
+      // T1 腿 A：中转 1 次（v0.5.2，不重试、不等），URL 过试听黑名单才算胜出
+      const relayLeg = (async () => {
+        try {
+          const response = await axios.get(API, {
+            params: { id: song.id, quality: qualityCode },
+            timeout: 8000,
+          });
+          const body = response.data;
+          if (body && body.code === 0 && body.data && body.data.url) {
+            if (isTrialAudioUrl(body.data.url)) return null;
+            return { url: body.data.url, headers };
+          }
+          return null;
+        } catch (e) {
+          return null;
         }
-      } catch (e) {
-        // 静默换下一条路
+      })();
+
+      // T1 腿 B：74520 解析，700ms hedge——中转若快速回整首则不触发
+      // v0.6.2：中转失败后走 74520 兜底（2026-11-24 中转大面积 404 回退）。
+      // 74520 只能解析非 VIP 酷狗歌（VIP 四档全 404），无账号静默跳过。
+      let hedgeTimer = null;
+      const dlLeg = new Promise((resolve) => {
+        hedgeTimer = setTimeout(async () => {
+          try {
+            const dl = await resolveDl74520Url("kugou", song.id, quality, {
+              title: song.title,
+              author: song.artist,
+            });
+            resolve(dl && dl.url ? dl : null);
+          } catch (e) {
+            resolve(null);
+          }
+        }, 700);
+      });
+
+      // T1：第一条带有效 URL 的胜出；全局 deadline 8s
+      const winner = await raceMediaLegs([relayLeg, dlLeg], 8000);
+      if (hedgeTimer) clearTimeout(hedgeTimer);
+      if (winner && winner.url) {
+        setCachedMediaUrl(cacheKey, winner);
+        return winner;
       }
+      throw new Error("获取播放链接失败");
+    })();
+
+    mediaInflight.set(cacheKey, task);
+    try {
+      return await task;
+    } finally {
+      mediaInflight.delete(cacheKey);
     }
-    // v0.6.2：中转失败后走 74520 兜底（2026-11-24 中转大面积 404 回退）。
-    // 74520 只能解析非 VIP 酷狗歌（VIP 四档全 404），无账号静默跳过。
-    const dl = await resolveDl74520Url("kugou", song.id, quality, {
-      title: song.title,
-      author: song.artist,
-    });
-    if (dl && dl.url) return dl;
-    throw new Error("获取播放链接失败");
   },
 
   /**

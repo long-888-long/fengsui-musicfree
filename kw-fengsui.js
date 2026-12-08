@@ -1,5 +1,5 @@
 /**
- * kw.js — 风誰·酷我 插件（风誰制作 · 二开专用版 v0.3.2）
+ * kw.js — 风誰·酷我 插件（风誰制作 · 二开专用版 v0.3.3）
  * ------------------------------------------------------------------
  * 风誰制作，仅供个人使用。
  * 本插件是在 Z·酷我原版（wenshao 原作，Super Z 反编译）基础上
@@ -46,6 +46,15 @@
  *   3. 封面回落（每日维护 0.2.4 同款，已同步进本文件）：
  *      cover_url 为空时补搜索结果自带封面。
  *   4. 补 primaryKey: ["id"]。
+ * v0.3.3 改动（2026-12-09，小更新，升第三位；提速）：
+ *   1. 搜歌并行抢：官方 r.s 与 FreeAPI /search 同时发，谁先带数据
+ *      用谁；r.s 超时 15s→5s，FreeAPI /search 超时 20s→8s；
+ *      结果、排序、格式化、封面补全逻辑不变。
+ *   2. 补封面加 3 秒总时限：FreeAPI /song 单次约 2 秒、并发多了
+ *      排队更慢，实测补 7–16 首封面要 8–13 秒、拖住整页搜索；
+ *      时限到即返回，已补上的保留，没补上的留空（播放时
+ *      getMusicInfo 会补），不阻塞搜索结果。
+ *   3. 播放链不动（FreeAPI → mobi.s，不走 74520）。
  * ------------------------------------------------------------------
  * v0.3.1 改动（2026-11-28，小更新，升第三位）：
  *   1. 播放加第二层兜底：FreeAPI 失败时调酷我官方
@@ -669,13 +678,19 @@ async function fetchKwBangSongs(bangId, pageNo, pageSize) {
  * 批量补榜单歌曲封面：ksong.s 不给封面，专辑封面地址无法从
  * albumid 推导，逐首调 FreeAPI /song/{id} 详情取 cover_url
  * （并发 10，单首失败留空，不阻塞整页）。
+ * v0.3.3：加 3 秒总时限——FreeAPI /song 单次约 2 秒、并发多了排队
+ * 更慢，补封面不能拖住整页搜索；时限到即返回，已补上的封面保留，
+ * 没补上的留空（播放时 getMusicInfo 会补），不阻塞搜索结果。
  * @param {Array} songs 榜单歌曲列表（原地补 artwork/duration）
  */
 async function fillKwSongCovers(songs) {
   const CONC = 10;
+  const DEADLINE_MS = 3000;
+  const deadline = Date.now() + DEADLINE_MS;
   let idx = 0;
   async function worker() {
     while (idx < songs.length) {
+      if (Date.now() >= deadline) break;
       const s = songs[idx++];
       try {
         const r = await axios.get(
@@ -693,9 +708,13 @@ async function fillKwSongCovers(songs) {
       }
     }
   }
-  await Promise.all(
-    Array.from({ length: Math.min(CONC, songs.length) }, () => worker())
-  );
+  // 总时限兜底：即使有请求在途，时限到也返回，不等慢请求
+  await Promise.race([
+    Promise.all(
+      Array.from({ length: Math.min(CONC, songs.length) }, () => worker())
+    ),
+    new Promise((resolve) => setTimeout(resolve, DEADLINE_MS)),
+  ]);
 }
 
 
@@ -862,6 +881,42 @@ function normalizeKwRsArtist(raw) {
 
 
 /**
+ * 并行抢答（v0.3.3 提速）：多个搜索候选并行跑，第一个带数据的胜出；
+ * 都没数据时取第一个成功（哪怕空）的结果；全失败返回 null。
+ * 每个候选是返回“已格式化结果对象 | null”的 promise；失败或空都算 null。
+ * @param {Array<Promise<object|null>>} candidates
+ * @returns {Promise<object|null>}
+ */
+function raceFirstWithData(candidates) {
+  return new Promise((resolve) => {
+    if (!candidates || !candidates.length) return resolve(null);
+    let pending = candidates.length;
+    let firstEmpty = undefined;
+    let done = false;
+    candidates.forEach((p) => {
+      Promise.resolve(p).then(
+        (v) => {
+          if (done) return;
+          if (v && Array.isArray(v.data) && v.data.length) {
+            done = true;
+            resolve(v);
+          } else {
+            if (firstEmpty === undefined) firstEmpty = v || null;
+            pending -= 1;
+            if (pending === 0) resolve(firstEmpty === undefined ? null : firstEmpty);
+          }
+        },
+        () => {
+          if (done) return;
+          pending -= 1;
+          if (pending === 0) resolve(firstEmpty === undefined ? null : firstEmpty);
+        }
+      );
+    });
+  });
+}
+
+/**
  * v0.3.0：调 search.kuwo.cn/r.s。https 不通再试 http；
  * 回包可能是字符串（axios 不解析 text/plain），手动 JSON.parse。
  * @param {object} params 请求参数（不含公共参数）
@@ -874,7 +929,7 @@ async function fetchKwRs(params) {
       const resp = await axios.get(base, {
         params: allParams,
         headers: { "User-Agent": UA, Referer: "https://www.kuwo.cn/" },
-        timeout: 15000,
+        timeout: 5000,
       });
       const body =
         typeof resp.data === "string"
@@ -1306,7 +1361,7 @@ async function fetchKwMobiUrl(song, quality) {
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.3.2",
+  version: "0.3.3",
 
   primaryKey: ["id"],
 
@@ -1339,58 +1394,63 @@ module.exports = {
     const pn = pageNo - 1;
 
     if (t === "music") {
-      // 主路 r.s
-      try {
-        const body = await fetchKwRs({
-          all: keyword,
-          ft: "music",
-          pn,
-          rn: KW_RS_PAGE_SIZE,
-        });
-        const list = body && Array.isArray(body.abslist) ? body.abslist : null;
-        if (list) {
-          const total = Number(body.TOTAL || 0) || 0;
-          const songs = list.map(normalizeKwRsSong).filter(Boolean);
-          // r.s 封面一般都有，缺的再走详情接口补（老逻辑）
+      // v0.3.3：主路 r.s 与回退 FreeAPI /search 并行抢，谁先带数据用谁；
+      // FreeAPI 超时 20s→8s；封面补全、排序、格式化逻辑不变
+      const rsP = (async () => {
+        try {
+          const body = await fetchKwRs({
+            all: keyword,
+            ft: "music",
+            pn,
+            rn: KW_RS_PAGE_SIZE,
+          });
+          const list = body && Array.isArray(body.abslist) ? body.abslist : null;
+          if (list) {
+            const total = Number(body.TOTAL || 0) || 0;
+            const songs = list.map(normalizeKwRsSong).filter(Boolean);
+            // r.s 封面一般都有，缺的再走详情接口补（老逻辑）
+            const noCover = songs.filter((s) => !s.artwork);
+            if (noCover.length) {
+              await fillKwSongCovers(noCover);
+            }
+            return {
+              isEnd:
+                total > 0
+                  ? pageNo * KW_RS_PAGE_SIZE >= total
+                  : songs.length < KW_RS_PAGE_SIZE,
+              data: songs,
+            };
+          }
+        } catch (e) {}
+        return null;
+      })();
+      const freeApiP = (async () => {
+        try {
+          const response = await axios.get(API + "/search", {
+            params: { msg: keyword, num: 20 },
+            timeout: 8000,
+          });
+          const body = response.data;
+          if (
+            !body ||
+            !body.ok ||
+            !body.data ||
+            !Array.isArray(body.data.items)
+          ) {
+            return null;
+          }
+          const songs = body.data.items.map(normalizeSong);
           const noCover = songs.filter((s) => !s.artwork);
           if (noCover.length) {
             await fillKwSongCovers(noCover);
           }
-          return {
-            isEnd:
-              total > 0
-                ? pageNo * KW_RS_PAGE_SIZE >= total
-                : songs.length < KW_RS_PAGE_SIZE,
-            data: songs,
-          };
+          return { isEnd: true, data: songs };
+        } catch (e) {
+          return null;
         }
-      } catch (e) {
-        // 回退 FreeAPI
-      }
-      // 回退：FreeAPI /search（v0.2.3 前的老路，不分页）
-      try {
-        const response = await axios.get(API + "/search", {
-          params: { msg: keyword, num: 20 },
-          timeout: 20000,
-        });
-        const body = response.data;
-        if (
-          !body ||
-          !body.ok ||
-          !body.data ||
-          !Array.isArray(body.data.items)
-        ) {
-          return { isEnd: true, data: [] };
-        }
-        const songs = body.data.items.map(normalizeSong);
-        const noCover = songs.filter((s) => !s.artwork);
-        if (noCover.length) {
-          await fillKwSongCovers(noCover);
-        }
-        return { isEnd: true, data: songs };
-      } catch (e) {
-        return { isEnd: true, data: [] };
-      }
+      })();
+      const won = await raceFirstWithData([rsP, freeApiP]);
+      return won || { isEnd: true, data: [] };
     }
 
     if (t === "album") {

@@ -1,5 +1,5 @@
 /**
- * wy.js — 风誰·网易云 插件（风誰制作 · 二开专用版 v0.2.3）
+ * wy.js — 风誰·网易云 插件（风誰制作 · 二开专用版 v0.2.4）
  * ------------------------------------------------------------------
  * 风誰制作，仅供个人使用。
  * 本插件是在 Z·网易云原版（wenshao 原作，Super Z 反编译）基础上
@@ -125,6 +125,19 @@
  *   2. 补 primaryKey: ["id"]；补 hints（歌单/单曲导入粘贴提示）。
  *   3. 验过：上游数据无 HTML 实体、搜索无 formats 字段，
  *      故 he.decode 与 formats 透传不适用，不做。
+ * v0.2.4 改动（2026-12-09，小更新，升第三位；提速）：
+ *   1. 搜索并行抢：官方与中转同时发，谁先带数据用谁；官方超时
+ *      10s→5s，中转 8s 不变；排序、去重、格式化结果不变。
+ *   2. 播放：发中转 song/url 的同时启动 74520 登录（已登录复用
+ *      会话），中转给试听/空时解析不用再等登录；HEAD 验试听超时
+ *      5s→3s，仍 fail-open；试听判定与“不放试听”规则不动。
+ *   3. 扩展（T1/T2/T4）：播放腿竞速——中转立即开火，74520 设
+ *      700ms hedge，第一条验过是整首的胜出，全局 deadline 8s；
+ *      验真链：URL 试听黑名单先行，体积下限 max(128KB, 时长×
+ *      3KB/s)，大小未知时 HEAD 无长度再 Range 探针，体积比对
+ *      只在 high/super 时做；已验过的整首链接缓存 5 分钟
+ *      （键=平台:歌 ID:音质），同歌同音质同时只取一次。
+ *      isFullAudioUrl 由 verifyRelayAudioUrl 替代（信号1/2 保留）。
  *
  */
 
@@ -320,6 +333,42 @@ function rankOriginalsFirst(songs, keyword) {
 }
 
 /**
+ * 并行抢答（v0.2.4 提速）：多个搜索候选并行跑，第一个带数据的胜出；
+ * 都没数据时取第一个成功（哪怕空）的结果；全失败返回 null。
+ * 每个候选是返回“已格式化结果对象 | null”的 promise；失败或空都算 null。
+ * @param {Array<Promise<object|null>>} candidates
+ * @returns {Promise<object|null>}
+ */
+function raceFirstWithData(candidates) {
+  return new Promise((resolve) => {
+    if (!candidates || !candidates.length) return resolve(null);
+    let pending = candidates.length;
+    let firstEmpty = undefined;
+    let done = false;
+    candidates.forEach((p) => {
+      Promise.resolve(p).then(
+        (v) => {
+          if (done) return;
+          if (v && Array.isArray(v.data) && v.data.length) {
+            done = true;
+            resolve(v);
+          } else {
+            if (firstEmpty === undefined) firstEmpty = v || null;
+            pending -= 1;
+            if (pending === 0) resolve(firstEmpty === undefined ? null : firstEmpty);
+          }
+        },
+        () => {
+          if (done) return;
+          pending -= 1;
+          if (pending === 0) resolve(firstEmpty === undefined ? null : firstEmpty);
+        }
+      );
+    });
+  });
+}
+
+/**
  * 把网易云官方评论接口返回的一条评论归一化成 MusicFree 的评论结构
  * 格式按官方 bilibili 示例插件的 formatComment：
  *   { id, nickName, avatar, comment, like, createAt, location }
@@ -345,25 +394,173 @@ function formatNetEaseComment(c) {
 }
 
 /**
- * 校验直链是不是整首（v0.0.16 新增）：Meting 偶尔会给 VIP 歌返回试听片段
- * （如七里香只给 387KB，远短于整首），HEAD 看 Content-Length，明显短于
- * 整首就当失败，让链路继续走到跨平台兜底。HEAD 失败或无 Content-Length
- * 时放行（不阻塞）。按 128k 估算整首大小（高音质文件更大，只会更宽松）。
+ * URL 试听特征黑名单（T2，零成本，先做）：命中任一特征即判为试听/非音频，
+ * 直接拒掉，不花一次请求。特征来自 LX 音源调研（栖弦 isTrialUrl /
+ * 椰子 isTxTrialUrl）：网易云 outer 跳转器、QQ 铃声截断 RS01/RS02、
+ * trial/试听关键字、_30./30s. 试听文件名、假试听图床。
+ * @param {string} url 播放直链
+ * @returns {boolean} 是试听/可疑返回 true
+ */
+function isTrialAudioUrl(url) {
+  if (!url || typeof url !== "string") return true;
+  return /(?:music\.163\.com\/song\/media\/outer\/url|\/outer\/url|fcg_pyq_play|RS0[12][^\/]*\.(?:mp3|flac|m4a|aac)|trial|试听|audition|preview|free[\s_-]*trial|_30\.|30s\.|short\.|cdn-img\.gitcode\.com)/i.test(url);
+}
+
+/**
+ * 体积下限（T2）：判试听的最低门槛。30 秒试听（128k 约 480KB）对
+ * 4 分钟的歌（下限约 720KB）直接判掉；时长未知时只要求大于 128KB。
+ * @param {number} size 文件大小（字节）
+ * @param {number} durationSec 歌曲时长（秒），未知传 0
+ * @returns {boolean} 达到下限返回 true
+ */
+function passesSizeFloor(size, durationSec) {
+  const floor = Math.max(128 * 1024, (Number(durationSec) || 0) * 3000);
+  return size >= floor;
+}
+
+/**
+ * 探针取文件总大小（T2）：先 HEAD（3s）读 Content-Length；HEAD 无长度时
+ * 再 Range 探针（GET + Range: bytes=0-0，3s）读 Content-Range 总量；
+ * 都探不到返回 0（调用方 fail-open，不阻塞播放）。
  * @param {string} url 直链
- * @param {number} durationSec 歌曲时长（秒）
+ * @returns {Promise<number>} 文件总大小（字节），探不到返回 0
+ */
+async function probeAudioSize(url) {
+  try {
+    const res = await axios.head(url, { timeout: 3000, maxRedirects: 5 });
+    const len = Number(res.headers && res.headers["content-length"]);
+    if (len && len > 0) return len;
+  } catch (e) {}
+  try {
+    const res = await axios.get(url, {
+      headers: { Range: "bytes=0-0" },
+      timeout: 3000,
+      maxRedirects: 5,
+    });
+    const cr = res.headers && res.headers["content-range"];
+    if (cr) {
+      const m = /\/(\d+)\s*$/.exec(String(cr));
+      if (m) return Number(m[1]);
+    }
+    const len = Number(res.headers && res.headers["content-length"]);
+    if (len && len > 0) return len;
+  } catch (e) {}
+  return 0;
+}
+
+/**
+ * 验中转直链是不是整首（T2 验真链，替代 v0.0.18 的纯 HEAD）：
+ * 黑名单先行 → 已知大小时按体积判（下限 + 信号1/2 + 高音质体积比对），
+ * 不花请求；大小未知时探针取长度，探不到则 fail-open（不阻塞）。
+ * 体积比对只在要高音质（high/super）时做，128k/320k 只做下限。
+ * @param {string} url 直链
+ * @param {number} size 中转给的文件大小（字节），未知传 0
+ * @param {number} br 中转给的码率（bps），未知传 0
+ * @param {number} durationSec 歌曲时长（秒），未知传 0
+ * @param {string} quality 请求的音质档位
+ * @param {number} requestedBr 所要档位的码率（bps）
  * @returns {Promise<boolean>} 是整首返回 true
  */
-async function isFullAudioUrl(url, durationSec) {
-  if (!durationSec || durationSec <= 0) return true;
-  try {
-    const res = await axios.head(url, { timeout: 5000, maxRedirects: 5 });
-    const len = Number(res.headers && res.headers["content-length"]);
-    if (!len || len <= 0) return true;
-    const expected = (durationSec * 128) / 8 * 1000;
-    return len >= expected * 0.6;
-  } catch (e) {
+async function verifyRelayAudioUrl(url, size, br, durationSec, quality, requestedBr) {
+  if (isTrialAudioUrl(url)) return false;
+  const dur = Number(durationSec) || 0;
+  const knownSize = Number(size) || 0;
+  const knownBr = Number(br) || 0;
+  const highQ = quality === "high" || quality === "super";
+  if (knownSize > 0) {
+    if (!passesSizeFloor(knownSize, dur)) return false;
+    // 体积比对的码率：高音质时按所要档位算（防低码冒充），否则按中转给的码率算
+    const checkBr = highQ && requestedBr > knownBr ? requestedBr : knownBr;
+    if (dur > 0 && checkBr > 0) {
+      const expected = (dur * checkBr) / 8;
+      if (knownSize < expected * 0.6) return false;
+    }
+    if (dur <= 0 && knownSize < 2000000) return false;
     return true;
   }
+  const len = await probeAudioSize(url);
+  if (!len) return true;
+  if (!passesSizeFloor(len, dur)) return false;
+  if (highQ && dur > 0 && requestedBr > 0) {
+    const expected = (dur * requestedBr) / 8;
+    if (len < expected * 0.6) return false;
+  }
+  return true;
+}
+
+/**
+ * 播放腿竞速（T1）：多条腿并行，第一条带有效 URL 的胜出；全局 deadline
+ * 内都没胜出返回 null。失败/空腿不阻塞其它腿。
+ * @param {Array<Promise<object|null>>} legs 每条腿返回 {url, headers} 或 null
+ * @param {number} deadlineMs 全局 deadline（毫秒）
+ * @returns {Promise<object|null>}
+ */
+function raceMediaLegs(legs, deadlineMs) {
+  return new Promise((resolve) => {
+    if (!legs || !legs.length) return resolve(null);
+    let pending = legs.length;
+    let done = false;
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        resolve(null);
+      }
+    }, deadlineMs);
+    legs.forEach((p) => {
+      Promise.resolve(p).then(
+        (v) => {
+          if (done) return;
+          if (v && v.url) {
+            done = true;
+            clearTimeout(timer);
+            resolve(v);
+          } else {
+            pending -= 1;
+            if (pending === 0) {
+              done = true;
+              clearTimeout(timer);
+              resolve(null);
+            }
+          }
+        },
+        () => {
+          if (done) return;
+          pending -= 1;
+          if (pending === 0) {
+            done = true;
+            clearTimeout(timer);
+            resolve(null);
+          }
+        }
+      );
+    });
+  });
+}
+
+// ---- 取链缓存 + 在途去重（T4）----
+// 只缓存已验过是整首的链接；TTL 5 分钟；键 = 平台:歌 ID:音质；
+// 同一首歌同一音质同时只取一次（挂同一 Promise）。
+const MEDIA_URL_CACHE_TTL = 5 * 60 * 1000;
+const MEDIA_URL_CACHE_MAX = 100;
+const mediaUrlCache = new Map();
+const mediaInflight = new Map();
+
+function getCachedMediaUrl(key) {
+  const hit = mediaUrlCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    mediaUrlCache.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function setCachedMediaUrl(key, value) {
+  if (mediaUrlCache.size >= MEDIA_URL_CACHE_MAX) {
+    const oldest = mediaUrlCache.keys().next().value;
+    if (oldest !== undefined) mediaUrlCache.delete(oldest);
+  }
+  mediaUrlCache.set(key, { value, expiresAt: Date.now() + MEDIA_URL_CACHE_TTL });
 }
 
 /**
@@ -485,7 +682,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.2.3",
+  version: "0.2.4",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（原版中转 + 评论补全，仅供个人使用）",
   primaryKey: ["id"],
@@ -531,46 +728,51 @@ module.exports = {
    */
   async search(keyword, pageNo, searchType) {
     // v0.0.13：歌手搜索——官方直连 type=100，失败走中转 cloudsearch 兜底
+    // v0.2.4：官方与中转并行抢，谁先带数据用谁；官方超时 10s→5s
     if (searchType === "artist") {
       const limit = 10;
       const offset = (pageNo - 1) * limit;
-      try {
-        const response = await axios.get(NETEASE_API + "/api/v1/search/get", {
-          params: { s: keyword, type: 100, offset, limit },
-          timeout: 10000,
-        });
-        if (response.data && response.data.code === 200) {
-          const result = response.data.result || {};
-          const artists = result.artists || [];
-          const totalCount = result.artistCount || 0;
-          return {
-            isEnd: pageNo * limit >= totalCount || !artists.length,
-            data: artists.map(formatArtist),
-          };
-        }
-      } catch (e) {
-        // 官方失败，落到中转兜底
-      }
-      try {
-        const response = await axios.get(SERVER + "cloudsearch", {
-          params: { keywords: keyword, type: 100, limit, offset },
-          timeout: 8000,
-        });
-        if (response.data && response.data.code === 200) {
-          const result = response.data.result || {};
-          const artists = result.artists || [];
-          const totalCount = result.artistCount || 0;
-          return {
-            isEnd: pageNo * limit >= totalCount || !artists.length,
-            data: artists.map(formatArtist),
-          };
-        }
-      } catch (e) {
-        // 中转也失败，返回空，不抛错
-      }
-      return { isEnd: true, data: [] };
+      const officialP = (async () => {
+        try {
+          const response = await axios.get(NETEASE_API + "/api/v1/search/get", {
+            params: { s: keyword, type: 100, offset, limit },
+            timeout: 5000,
+          });
+          if (response.data && response.data.code === 200) {
+            const result = response.data.result || {};
+            const artists = result.artists || [];
+            const totalCount = result.artistCount || 0;
+            return {
+              isEnd: pageNo * limit >= totalCount || !artists.length,
+              data: artists.map(formatArtist),
+            };
+          }
+        } catch (e) {}
+        return null;
+      })();
+      const relayP = (async () => {
+        try {
+          const response = await axios.get(SERVER + "cloudsearch", {
+            params: { keywords: keyword, type: 100, limit, offset },
+            timeout: 8000,
+          });
+          if (response.data && response.data.code === 200) {
+            const result = response.data.result || {};
+            const artists = result.artists || [];
+            const totalCount = result.artistCount || 0;
+            return {
+              isEnd: pageNo * limit >= totalCount || !artists.length,
+              data: artists.map(formatArtist),
+            };
+          }
+        } catch (e) {}
+        return null;
+      })();
+      const won = await raceFirstWithData([officialP, relayP]);
+      return won || { isEnd: true, data: [] };
     }
     // v0.0.15：专辑 / 歌单搜索——官方直连，失败走中转兜底
+    // v0.2.4：官方与中转并行抢，谁先带数据用谁；官方超时 10s→5s
     if (searchType === "album" || searchType === "sheet") {
       const type = searchType === "album" ? 10 : 1000;
       const limit = 10;
@@ -588,27 +790,29 @@ module.exports = {
           data: list.map(format).filter((x) => x.id),
         };
       };
-      try {
-        const response = await axios.get(NETEASE_API + "/api/v1/search/get", {
-          params: { s: keyword, type, offset, limit },
-          timeout: 10000,
-        });
-        const parsed = tryParse(response.data);
-        if (parsed && parsed.data.length) return parsed;
-      } catch (e) {
-        // 官方失败，落到中转兜底
-      }
-      try {
-        const response = await axios.get(SERVER + "cloudsearch", {
-          params: { keywords: keyword, type, limit, offset },
-          timeout: 8000,
-        });
-        const parsed = tryParse(response.data);
-        if (parsed) return parsed;
-      } catch (e) {
-        // 中转也失败，返回空，不抛错
-      }
-      return { isEnd: true, data: [] };
+      const officialP = (async () => {
+        try {
+          const response = await axios.get(NETEASE_API + "/api/v1/search/get", {
+            params: { s: keyword, type, offset, limit },
+            timeout: 5000,
+          });
+          const parsed = tryParse(response.data);
+          if (parsed && parsed.data.length) return parsed;
+        } catch (e) {}
+        return null;
+      })();
+      const relayP = (async () => {
+        try {
+          const response = await axios.get(SERVER + "cloudsearch", {
+            params: { keywords: keyword, type, limit, offset },
+            timeout: 8000,
+          });
+          return tryParse(response.data);
+        } catch (e) {}
+        return null;
+      })();
+      const won = await raceFirstWithData([officialP, relayP]);
+      return won || { isEnd: true, data: [] };
     }
     if (searchType !== "music") {
       return { isEnd: true, data: [] };
@@ -617,58 +821,65 @@ module.exports = {
     const limit = 15;
     const offset = (pageNo - 1) * limit;
 
-    // 主路：网易云官方直连搜索（不登录也能搜，原唱优先）
-    try {
-      const response = await axios.get(NETEASE_API + "/api/v1/search/get", {
-        params: { s: keyword, type: 1, offset, limit },
-        timeout: 10000,
-      });
-      if (response.data && response.data.code === 200) {
+    // v0.2.4：官方与中转并行抢，谁先带数据用谁；官方超时 10s→5s
+    // （原来是官方先、官方 0 条才试中转；现在两边同时发，官方 0 条
+    // 时官方候选返回 null，中转有数据即胜出，语义不变）
+    const officialP = (async () => {
+      try {
+        const response = await axios.get(NETEASE_API + "/api/v1/search/get", {
+          params: { s: keyword, type: 1, offset, limit },
+          timeout: 5000,
+        });
+        if (response.data && response.data.code === 200) {
+          const result = response.data.result || {};
+          const songs = result.songs || [];
+          const totalCount = result.songCount || 0;
+          if (songs.length) {
+            const formatted = songs.map(formatSong);
+            await fillArtworkFromDetail(formatted);
+            return {
+              isEnd: pageNo * limit >= totalCount,
+              data: rankOriginalsFirst(formatted, keyword),
+            };
+          }
+          // v0.0.15：官方返回 0 条也试中转（官方可能限流/空返回，中转或有结果）
+        }
+      } catch (e) {}
+      return null;
+    })();
+    const relayP = (async () => {
+      try {
+        const response = await axios.get(SERVER + "cloudsearch", {
+          params: { keywords: keyword, type: 1, limit, offset },
+          timeout: 8000,
+        });
+        if (!response.data || response.data.code !== 200) return null;
         const result = response.data.result || {};
         const songs = result.songs || [];
         const totalCount = result.songCount || 0;
-        if (songs.length) {
-          const formatted = songs.map(formatSong);
-          await fillArtworkFromDetail(formatted);
-          return {
-            isEnd: pageNo * limit >= totalCount,
-            data: rankOriginalsFirst(formatted, keyword),
-          };
-        }
-        // v0.0.15：官方返回 0 条也试中转（官方可能限流/空返回，中转或有结果）
+        const formatted = songs.map(formatSong);
+        await fillArtworkFromDetail(formatted);
+        return {
+          isEnd: pageNo * limit >= totalCount,
+          data: rankOriginalsFirst(formatted, keyword),
+        };
+      } catch (e) {
+        return null;
       }
-    } catch (e) {
-      // 官方搜索失败，落到中转兜底
-    }
-
-    // 兜底：原版中转 cloudsearch（保留原版长处）；失败返回空，不抛错
-    try {
-      const response = await axios.get(SERVER + "cloudsearch", {
-        params: { keywords: keyword, type: 1, limit, offset },
-        timeout: 8000,
-      });
-      if (!response.data || response.data.code !== 200) {
-        return { isEnd: true, data: [] };
-      }
-      const result = response.data.result || {};
-      const songs = result.songs || [];
-      const totalCount = result.songCount || 0;
-      const formatted = songs.map(formatSong);
-      await fillArtworkFromDetail(formatted);
-      return {
-        isEnd: pageNo * limit >= totalCount,
-        data: rankOriginalsFirst(formatted, keyword),
-      };
-    } catch (e) {
-      return { isEnd: true, data: [] };
-    }
+    })();
+    const won = await raceFirstWithData([officialP, relayP]);
+    return won || { isEnd: true, data: [] };
   },
 
   /**
    * 获取播放地址
-   * v0.2.3：链路现为中转 1 次（带试听检测）→ 74520 → 抛错；
+   * v0.2.4：竞速 + 验真链 + 缓存（T1/T2/T4）——中转立即开火，74520 设
+   * 700ms hedge（中转快速回整首则 74520 不触发；中转慢/空/试听时 74520
+   * 已在途）；第一条验过是整首的胜出，另一路取消；全局 deadline 8s；
+   * 已验过的整首链接缓存 5 分钟，同歌同音质同时只取一次。
+   * 试听判断：黑名单 → 体积下限/信号1/2 → 探针（大小未知时），
+   * 已知是试听的中转链接绝不返回（宁可报无音源）。
    * gdstudio/星海/Meting/酷狗跨平台已删（见下“已删”）。
-   * 试听判断：按歌曲时长算，文件明显短于整首就是试听。
    * @param {{_songId?: string, id: string, duration?: number}} song 歌曲对象
    * @param {string} quality 音质档位
    */
@@ -680,55 +891,79 @@ module.exports = {
       "User-Agent":
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     };
+    const cacheKey = "wy:" + songId + ":" + (quality || "standard");
 
-    // 先走原版中转（保留原版长处）
-    let proxyUrl = null;
-    let proxyIsTrial = false;
+    // T4：缓存命中直接返回（只缓存已验过是整首的链接）
+    const hit = getCachedMediaUrl(cacheKey);
+    if (hit) return hit;
+    // T4：在途去重——同歌同音质同时只取一次
+    const pending = mediaInflight.get(cacheKey);
+    if (pending) return pending;
+
+    const task = (async () => {
+      // v0.2.4：发中转的同时就启动 74520 登录（已登录直接复用会话），
+      // 这样 hedge 到时解析不用再等登录；中转给整首时登录会话留待下次用。
+      // 无账号时 dl74520Login 直接返回 false，不发请求、不阻塞。
+      dl74520Login().catch(() => {});
+
+      // T1 腿 A：中转立即开火，验过是整首才算胜出
+      const relayLeg = (async () => {
+        try {
+          const response = await axios.get(SERVER + "song/url", {
+            params: { id: songId, br },
+            timeout: 8000,
+          });
+          const data = (response.data && response.data.data) || [];
+          const item = data[0] || {};
+          const url = item.url || null;
+          if (!url) return null;
+          const ok = await verifyRelayAudioUrl(
+            url,
+            item.size,
+            item.br,
+            song.duration,
+            quality,
+            br
+          );
+          if (!ok) return null;
+          return { url, headers };
+        } catch (e) {
+          return null;
+        }
+      })();
+
+      // T1 腿 B：74520 解析，700ms hedge——中转若快速回整首则不触发
+      let hedgeTimer = null;
+      const dlLeg = new Promise((resolve) => {
+        hedgeTimer = setTimeout(async () => {
+          try {
+            const dl = await resolveDl74520Url("neteasemusic", songId, quality, {
+              title: song.title,
+              author: song.artist,
+            });
+            resolve(dl || null);
+          } catch (e) {
+            resolve(null);
+          }
+        }, 700);
+      });
+
+      // T1：第一条验过是整首的胜出；全局 deadline 8s
+      const winner = await raceMediaLegs([relayLeg, dlLeg], 8000);
+      if (hedgeTimer) clearTimeout(hedgeTimer);
+      if (winner && winner.url) {
+        setCachedMediaUrl(cacheKey, winner);
+        return winner;
+      }
+      throw new Error("该歌曲暂无音源（可能需 VIP 或已下架）");
+    })();
+
+    mediaInflight.set(cacheKey, task);
     try {
-      const response = await axios.get(SERVER + "song/url", {
-        params: { id: songId, br },
-        timeout: 8000,
-      });
-      const data = (response.data && response.data.data) || [];
-      const item = data[0] || {};
-      proxyUrl = item.url || null;
-      // 判断是不是 30 秒试听
-      // 信号1：有明确时长时，按时长算，文件明显短于整首就是试听
-      if (proxyUrl && item.size && item.br && song.duration > 0) {
-        const expected = (song.duration * item.br) / 8;
-        if (item.size < expected * 0.6) proxyIsTrial = true;
-      }
-      // 信号2：没时长时，看文件本身——30 秒试听很小（128k 约 480KB，320k 约 1.2MB），
-      // 整首歌通常几 MB 以上；文件小于 2MB 就当试听处理，去兜底拿整首
-      // （极短的歌误判也没关系，兜底拿到的还是同一首的整首）
-      if (!proxyIsTrial && proxyUrl && item.size && !song.duration) {
-        if (item.size < 2000000) proxyIsTrial = true;
-      }
-    } catch (e) {
-      // 中转失败就走兜底
+      return await task;
+    } finally {
+      mediaInflight.delete(cacheKey);
     }
-
-    // v0.0.18：中转直链也 HEAD 再验一次——中转偶尔不给 size 元数据时，
-    // 试听会从上面两道信号漏网；HEAD 判定为试听就当这层失败，走兜底。
-    // HEAD 失败/无长度时放行（isFullAudioUrl 内部已 fail-open，不阻塞）。
-    if (proxyUrl && !proxyIsTrial && !(await isFullAudioUrl(proxyUrl, song.duration))) {
-      proxyIsTrial = true;
-    }
-
-    // 中转给的是试听（或拿不到），走 74520 解析同平台同首歌拿整首
-    // （网易云 VIP 歌 exhigh 可解析；不填账号时静默跳过，落到下面的报错）
-    // 已删：gdstudio、星海、Meting、酷狗跨平台（74520 已覆盖，重复的慢路）
-    if (!proxyUrl || proxyIsTrial) {
-      const dlX = await resolveDl74520Url("neteasemusic", songId, quality, {
-        title: song.title,
-        author: song.artist,
-      });
-      if (dlX) return dlX;
-    }
-    // v0.0.18：已知是试听的中转链接不再当最后手段返回——宁可报无音源，
-    // 也不让用户听到 30 秒就断（用户 2026-11-21 实测《我不难过》仍 30 秒）。
-    if (proxyUrl && !proxyIsTrial) return { url: proxyUrl, headers };
-    throw new Error("该歌曲暂无音源（可能需 VIP 或已下架）");
   },
 
   /**
