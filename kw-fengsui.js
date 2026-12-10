@@ -1303,6 +1303,33 @@ async function fetchKwCommentsWww(sid, pageNo) {
 
 
 /**
+ * v0.3.4：酷我第一层试听门禁（2026-12-10 维护发现试听漏网）。
+ * FreeAPI /url 间歇返回通用 12.7 秒试听文件（约 77KB，不同歌同一文件），
+ * 拿到 url 后先 HEAD 验大小：已知时长 D 时按 128k 折算（D×16KB），实测
+ * < 0.5×期望判试听；时长未知时绝对下限 500KB。HEAD 失败/无长度时放行
+ * （验不到不堵正常播放）。与 mobi.s 的 duration 门禁同款 0.5× 阈值。
+ * @param {string} url FreeAPI 返回的播放链接
+ * @param {number} durationSec 已知时长（秒），0 表示未知
+ * @returns {Promise<boolean>} true = 是试听（丢弃），false = 放行
+ */
+async function isKwTrialUrl(url, durationSec) {
+  try {
+    const resp = await axios.head(url, { timeout: 2000, maxRedirects: 5 });
+    const len = Number(resp.headers && resp.headers["content-length"]) || 0;
+    if (!len) return false; // 探不到长度，放行
+    const dur = Number(durationSec) || 0;
+    if (dur > 0) {
+      const expected = dur * 16 * 1024;
+      return len < expected * 0.5;
+    }
+    return len < 500 * 1024;
+  } catch (e) {
+    return false; // HEAD 失败，放行
+  }
+}
+
+
+/**
  * v0.3.1：调酷我官方 mobi.s 拿播放直链（FreeAPI 失败时的第二层）。
  * 只取 jiexiang 源“后端 8：酷我官方”的写法，第三方中转与手机版/
  * 车机版变体一律不采用。试听门禁：回包 duration（秒）与已知时长
@@ -1361,7 +1388,7 @@ async function fetchKwMobiUrl(song, quality) {
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.3.3",
+  version: "0.3.4",
 
   primaryKey: ["id"],
 
@@ -1557,15 +1584,21 @@ module.exports = {
         );
         const body = response.data;
         if (body && body.ok && body.data && body.data.url) {
-          return {
-            url: body.data.url,
+          // v0.3.4：第一层试听门禁——FreeAPI 间歇返回通用 12.7 秒试听
+          // （约 77KB，不同歌同一文件）；HEAD 验大小，判试听则当本层
+          // 失败、静默落第二层 mobi.s，不直接返回
+          const trial = await isKwTrialUrl(body.data.url, song.duration);
+          if (!trial) {
+            return {
+              url: body.data.url,
 
-            headers: {
-              "User-Agent": UA,
+              headers: {
+                "User-Agent": UA,
 
-              Referer: "http://www.kuwo.cn/",
-            },
-          };
+                Referer: "http://www.kuwo.cn/",
+              },
+            };
+          }
         }
       }
     } catch (e) {
