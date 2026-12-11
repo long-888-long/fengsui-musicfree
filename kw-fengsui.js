@@ -1306,26 +1306,34 @@ async function fetchKwCommentsWww(sid, pageNo) {
  * v0.3.4：酷我第一层试听门禁（2026-12-10 维护发现试听漏网）。
  * FreeAPI /url 间歇返回通用 12.7 秒试听文件（约 77KB，不同歌同一文件），
  * 拿到 url 后先 HEAD 验大小：已知时长 D 时按 128k 折算（D×16KB），实测
- * < 0.5×期望判试听；时长未知时绝对下限 500KB。HEAD 失败/无长度时放行
- * （验不到不堵正常播放）。与 mobi.s 的 duration 门禁同款 0.5× 阈值。
+ * < 0.5×期望判试听；时长未知时绝对下限 500KB。与 mobi.s 的 duration
+ * 门禁同款 0.5× 阈值。
+ * v0.3.5：改 fail-closed（2026-12-11《发如雪》残留漏网 1/87）——0.3.4
+ * 的 HEAD 失败/无长度时放行，让 HEAD 没跑通的试听漏过去了；现在 HEAD
+ * 重试一次（超时放宽到 3 秒），两次都探不到长度时当试听处理（第一层作
+ * 失败、落 mobi.s），不再放行未经验证的 URL。
  * @param {string} url FreeAPI 返回的播放链接
  * @param {number} durationSec 已知时长（秒），0 表示未知
- * @returns {Promise<boolean>} true = 是试听（丢弃），false = 放行
+ * @returns {Promise<boolean>} true = 是试听或无法验证（丢弃），false = 放行
  */
 async function isKwTrialUrl(url, durationSec) {
-  try {
-    const resp = await axios.head(url, { timeout: 2000, maxRedirects: 5 });
-    const len = Number(resp.headers && resp.headers["content-length"]) || 0;
-    if (!len) return false; // 探不到长度，放行
-    const dur = Number(durationSec) || 0;
-    if (dur > 0) {
-      const expected = dur * 16 * 1024;
-      return len < expected * 0.5;
+  let len = 0;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await axios.head(url, { timeout: 3000, maxRedirects: 5 });
+      len = Number(resp.headers && resp.headers["content-length"]) || 0;
+      if (len) break; // 拿到长度，跳出重试
+    } catch (e) {
+      // 继续重试
     }
-    return len < 500 * 1024;
-  } catch (e) {
-    return false; // HEAD 失败，放行
   }
+  if (!len) return true; // 两次都探不到长度：当试听处理，落 mobi.s
+  const dur = Number(durationSec) || 0;
+  if (dur > 0) {
+    const expected = dur * 16 * 1024;
+    return len < expected * 0.5;
+  }
+  return len < 500 * 1024;
 }
 
 
@@ -1388,7 +1396,7 @@ async function fetchKwMobiUrl(song, quality) {
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.3.4",
+  version: "0.3.5",
 
   primaryKey: ["id"],
 
