@@ -7,12 +7,6 @@
 在 MusicFree 里添加订阅，装一次得四个：
 
 ```
-https://cdn.jsdelivr.net/gh/long-888-long/fengsui-musicfree@main/plugins.json
-```
-
-备用订阅（主订阅拉不到时用）：
-
-```
 https://fengshei-musicfree.a2-cf3.workers.dev/plugins.json
 ```
 
