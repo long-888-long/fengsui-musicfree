@@ -1799,11 +1799,11 @@ async function fetchDl74520Token(force) {
   dl74520TokenPromise = (async () => {
     try {
       const res = await axios.get(DL74520_BASE + "/", {
-        timeout: 3000,
+        timeout: 6000,
         headers: { "User-Agent": DL74520_UA },
         responseType: "text",
       });
-      const html = typeof res.data === "string" ? res.data : "";
+      const html = typeof res.data === "string" ? res.data : JSON.stringify(res.data || "");
       const m = html.match(/name="x-client-token"\s+content="([^"]+)"/);
       if (m && m[1]) dl74520Token = m[1];
     } catch (e) {}
@@ -1844,7 +1844,7 @@ async function dl74520Login() {
         const res = await axios.post(
           DL74520_LOGIN,
           { account: creds.account, password: creds.password },
-          { timeout: 3000, headers: await dl74520Headers(attempt > 0) }
+          { timeout: 6000, headers: await dl74520Headers(attempt > 0) }
         );
         if (res && res.status === 200) {
           dl74520LoggedIn = true;
@@ -1892,7 +1892,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
           for_play: true,
         };
         if (extra && extra.mediaMid) body.media_mid = extra.mediaMid;
-        const res = await axios.post(DL74520_RESOLVE, body, { timeout: 3000, headers: await dl74520Headers(false) });
+        const res = await axios.post(DL74520_RESOLVE, body, { timeout: 6000, headers: await dl74520Headers(false) });
         const d = res && res.data;
         const inner = (d && d.data) || {};
         const url = inner.url || inner.audio_url || d.url || d.audio_url || "";
@@ -1922,7 +1922,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.7.1",
+  version: "0.7.2",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",
@@ -1963,6 +1963,8 @@ module.exports = {
    * @returns {{isEnd: boolean, data: Array}}
    */
   async search(keyword, page, searchType) {
+    // 74520 预热：搜歌时后台取令牌+登录，不阻塞搜索结果，点播放时直接解析
+    dl74520Login().catch(() => {});
     // v0.4.6：歌手搜索
     if (searchType === "artist") {
       const pageNo = page && page > 0 ? page : 1;
@@ -2096,7 +2098,7 @@ module.exports = {
 
       // T1：第一条带有效 URL 的胜出；全局 deadline 8s
       // v0.7.0：官方腿加入竞速，deadline 不变，官方腿不能拖住播放
-      const winner = await raceMediaLegs([officialLeg, relayLeg, dlLeg], 8000);
+      const winner = await raceMediaLegs([officialLeg, relayLeg, dlLeg], 12000);
       if (hedgeTimer) clearTimeout(hedgeTimer);
       if (winner && winner.url) {
         setCachedMediaUrl(cacheKey, winner);

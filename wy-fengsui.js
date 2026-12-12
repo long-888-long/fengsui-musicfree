@@ -651,11 +651,11 @@ async function fetchDl74520Token(force) {
   dl74520TokenPromise = (async () => {
     try {
       const res = await axios.get(DL74520_BASE + "/", {
-        timeout: 3000,
+        timeout: 6000,
         headers: { "User-Agent": DL74520_UA },
         responseType: "text",
       });
-      const html = typeof res.data === "string" ? res.data : "";
+      const html = typeof res.data === "string" ? res.data : JSON.stringify(res.data || "");
       const m = html.match(/name="x-client-token"\s+content="([^"]+)"/);
       if (m && m[1]) dl74520Token = m[1];
     } catch (e) {}
@@ -696,7 +696,7 @@ async function dl74520Login() {
         const res = await axios.post(
           DL74520_LOGIN,
           { account: creds.account, password: creds.password },
-          { timeout: 3000, headers: await dl74520Headers(attempt > 0) }
+          { timeout: 6000, headers: await dl74520Headers(attempt > 0) }
         );
         if (res && res.status === 200) {
           dl74520LoggedIn = true;
@@ -744,7 +744,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
           for_play: true,
         };
         if (extra && extra.mediaMid) body.media_mid = extra.mediaMid;
-        const res = await axios.post(DL74520_RESOLVE, body, { timeout: 3000, headers: await dl74520Headers(false) });
+        const res = await axios.post(DL74520_RESOLVE, body, { timeout: 6000, headers: await dl74520Headers(false) });
         const d = res && res.data;
         const inner = (d && d.data) || {};
         const url = inner.url || inner.audio_url || d.url || d.audio_url || "";
@@ -774,7 +774,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.3.1",
+  version: "0.3.2",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
@@ -819,6 +819,8 @@ module.exports = {
    * @param {string} searchType 搜索类型
    */
   async search(keyword, pageNo, searchType) {
+    // 74520 预热：搜歌时后台取令牌+登录，不阻塞搜索结果，点播放时直接解析
+    dl74520Login().catch(() => {});
     // v0.0.13：歌手搜索——官方直连 type=100，失败走中转 cloudsearch 兜底
     // v0.2.4：官方与中转并行抢，谁先带数据用谁；官方超时 10s→5s
     if (searchType === "artist") {
@@ -1077,7 +1079,7 @@ module.exports = {
       });
 
       // T1：第一条验过是整首的胜出；全局 deadline 8s
-      const winner = await raceMediaLegs([relayLeg, dlLeg], 8000);
+      const winner = await raceMediaLegs([relayLeg, dlLeg], 12000);
       if (hedgeTimer) clearTimeout(hedgeTimer);
       if (winner && winner.url) {
         setCachedMediaUrl(cacheKey, winner);
