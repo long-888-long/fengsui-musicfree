@@ -1,5 +1,5 @@
 /**
- * qq.js — 风誰·QQ音乐 插件（风誰制作 · 二开专用版 v0.7.6）
+ * qq.js — 风誰·QQ音乐 插件（风誰制作 · 二开专用版 v0.8.0）
  * ------------------------------------------------------------------
  * 风誰制作，仅供个人使用。
  * 本插件是在 Z·QQ音乐原版（wenshao 原作，Super Z 反编译）基础上
@@ -178,6 +178,24 @@
  *   2. 文件名必须用 strMediaMid：搜索结果常只给 songmid（mediaId==songmid），
  *      此时先调官方 fcg_play_single_song 取 file.media_mid（带缓存），
  *      取不到再用 songmid 兜底。
+ * v0.8.0 改动（2026-12-12，大更新，升第二位；官方直连可靠性）：
+ *   1. 官方搜索换域名：c.y.qq.com 已回 HTTP 500，同一
+ *      search_for_qq_cp 接口改走 shc.y.qq.com，参数不变；专辑
+ *      t=8 的 albumMID/albumName/singerName 字段已实测对齐。
+ *      中转与官方并行竞速结构不变，QQ 搜歌不再依赖中转死活。
+ *   2. 歌手歌曲/专辑改走 musicu 官方模块（GetSingerSongList /
+ *      GetAlbumList，匿名可用），官方优先，中转与官方搜索过滤
+ *      静默兜底；歌手简介/粉丝仍保留原有兜底，不删。
+ *   3. 榜单目录/详情改走 musicu ToplistInfoServer GetAll/GetDetail，
+ *      官方优先，中转与内置榜单/旧接口兜底；详情保留 media_mid。
+ *   4. 歌单详情改走 musicu uniform_get_Dissinfo 按
+ *      song_begin/song_num 分页，官方优先，中转与旧 DissInfo
+ *      静默兜底，不再受旧接口约 511 首上限；导入歌单同样
+ *      官方分页拉全量。
+ *   5. 单曲详情改走 musicu get_song_detail_yqq 取 songId/media_mid，
+ *      用于 vkey 的 media_mid 解析、getMusicInfo 与导入单曲；
+ *      失败静默落回 fcg_play_single_song。播放竞速、歌词翻译、
+ *      评论链路不变，仍不返回试听片段。
  *
  */
 
@@ -514,6 +532,7 @@ function normalizeSheet(raw) {
 function normalizeAlbum(raw) {
   const albumMid =
     raw.albumMID ||
+    raw.albumMid ||
     raw.mid ||
     raw.albummid ||
     raw.album_mid ||
@@ -535,8 +554,9 @@ function normalizeAlbum(raw) {
       "未知专辑",
     artist,
     artwork: buildCoverUrl(
-      raw.albumPic || raw.pic || raw.picUrl || raw.album_pic_mid
+      raw.albumPic || raw.pic || raw.picUrl || raw.album_pic_mid || albumMid
     ),
+    description: raw.publishDate || raw.publicTime || "",
     isAlbum: true,
   };
 }
@@ -1003,6 +1023,44 @@ function qqUtf8Decode(bytes) {
 const MUSICU_URL = "https://u.y.qq.com/cgi-bin/musicu.fcg";
 
 /**
+ * 调 QQ 官方 musicu.fcg 单模块接口（v0.8.0 新增统一封装）。
+ * 只认外层与内层 code 都为 0；失败返回 null，不抛错，调用方静默换路。
+ * @param {string} moduleName musicu module
+ * @param {string} methodName musicu method
+ * @param {object} param 业务参数
+ * @param {object} [comm] comm 参数（不同模块要求不同）
+ * @param {number} [timeout] 超时毫秒
+ * @returns {Promise<object | null>} req_0.data，失败为 null
+ */
+async function callMusicu(moduleName, methodName, param, comm, timeout) {
+  try {
+    const resp = await axios.post(
+      MUSICU_URL,
+      {
+        comm: comm || { cv: 4747474, ct: 24, uin: 0 },
+        req_0: { module: moduleName, method: methodName, param: param || {} },
+      },
+      {
+        headers: {
+          "Content-Type": "application/json",
+          Referer: "https://y.qq.com/",
+          "User-Agent": UA,
+        },
+        timeout: timeout || 8000,
+      }
+    );
+    const body = resp && resp.data;
+    const req = body && body.req_0;
+    if (!body || Number(body.code) !== 0 || !req || Number(req.code) !== 0) {
+      return null;
+    }
+    return req.data || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
  * 取 QQ 官方歌词翻译（v0.5.5 新增）
  *
  * 旧路走不通：中转 lyric 的 trans 为空；官方 fcg_query_lyric_new.fcg
@@ -1075,8 +1133,9 @@ async function fetchQQTranslation(songmid) {
  *
  * 搜索结果里的 mediaId 常常就是 songmid 本身（官方搜索不带 strMediaMid），
  * 而 vkey 文件名必须用 strMediaMid，用 songmid 会 fnameHitCache_404。
- * 此时调官方 fcg_play_single_song 取 file.media_mid（getMusicInfo 同款接口），
- * 带内存缓存（上限 200 条）；取不到就返回 ""，调用方用 songmid 兜底。
+ * v0.8.0：先调 musicu 单曲详情取 track_info.file.media_mid，
+ * 失败再落回 fcg_play_single_song；带内存缓存（上限 200 条），
+ * 取不到就返回 ""，调用方用 songmid 兜底。
  * @param {string} songmid QQ songmid
  * @returns {Promise<string>} strMediaMid，取不到为空串
  */
@@ -1085,20 +1144,26 @@ async function resolveQQMediaMid(songmid) {
   if (!songmid) return "";
   if (qqMediaMidCache.has(songmid)) return qqMediaMidCache.get(songmid);
   let mid = "";
-  try {
-    const response = await axios.get(
-      "https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg",
-      {
-        params: { songmid, format: "json" },
-        headers: { Referer: "https://y.qq.com/", "User-Agent": UA },
-        timeout: 5000,
-      }
-    );
-    const d =
-      response.data && response.data.data && response.data.data[0];
-    mid = (d && d.file && d.file.media_mid) || "";
-  } catch (e) {
-    mid = "";
+  const detail = await fetchQQSongDetailOfficial(songmid, 3500);
+  mid = (detail && detail.mediaId && detail.mediaId !== songmid)
+    ? detail.mediaId
+    : "";
+  if (!mid) {
+    try {
+      const response = await axios.get(
+        "https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg",
+        {
+          params: { songmid, format: "json" },
+          headers: { Referer: "https://y.qq.com/", "User-Agent": UA },
+          timeout: 3500,
+        }
+      );
+      const d =
+        response.data && response.data.data && response.data.data[0];
+      mid = (d && d.file && d.file.media_mid) || "";
+    } catch (e) {
+      mid = "";
+    }
   }
   if (qqMediaMidCache.size >= 200) {
     qqMediaMidCache.delete(qqMediaMidCache.keys().next().value);
@@ -1346,11 +1411,12 @@ function setCachedMediaUrl(key, value) {
   mediaUrlCache.set(key, { value, expiresAt: Date.now() + MEDIA_URL_CACHE_TTL });
 }
 
-// QQ 官方搜索直连（v0.5.7 搜索兜底用）
-// 中转 search 自 2026-11-21 晚起一律 400“搜索结果解析失败”；
-// 官方 c.y.qq.com/soso/fcgi-bin/search_for_qq_cp 直连可用，
-// t=0 单曲 / t=8 专辑，翻页正常。歌手/歌单没有可用的官方接口。
-const QQ_OFFICIAL_SEARCH = "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp";
+// QQ 官方搜索直连（v0.5.7 新增，v0.8.0 换域名）
+// 中转 search 间歇 400“搜索结果解析失败”；官方同一
+// search_for_qq_cp 接口在 c.y.qq.com 已回 HTTP 500，改走
+// shc.y.qq.com 后参数不变即可用，t=0 单曲 / t=8 专辑，翻页正常。
+// 歌手从单曲结果抽取，歌单仍无官方搜索接口。
+const QQ_OFFICIAL_SEARCH = "https://shc.y.qq.com/soso/fcgi-bin/search_for_qq_cp";
 const QQ_OFFICIAL_SEARCH_T = { music: 0, album: 8 };
 
 /**
@@ -1375,14 +1441,20 @@ function normalizeOfficialQQSong(raw) {
   };
 }
 
-/** 把官方搜索的专辑记录归一化 */
+/**
+ * 把官方搜索的专辑记录归一化。
+ * t=8 实测字段是 albumMID/albumName/singerName（大写 MID/Name），
+ * 与单曲列表的 albummid/albumname 不同；同时兼容小写写法防上游漂移。
+ */
 function normalizeOfficialQQAlbum(raw) {
+  const albumMid = raw.albumMID || raw.albumMid || raw.albummid || "";
   return {
-    id: String(raw.albumMID || ""),
+    id: String(albumMid),
     platform: PLATFORM,
-    title: raw.albumName || "未知专辑",
-    artist: raw.singerName || "未知歌手",
-    artwork: buildCoverUrl(raw.albumMID || ""),
+    title: raw.albumName || raw.albumname || "未知专辑",
+    artist: raw.singerName || raw.singername || "未知歌手",
+    artwork: buildCoverUrl(albumMid),
+    description: raw.publicTime || raw.publishDate || "",
     isAlbum: true,
   };
 }
@@ -1548,7 +1620,7 @@ function normalizeMusicuAlbumSong(si) {
     artist: singer || "未知歌手",
     album: album.name || "",
     albumId: String(album.mid || ""),
-    mediaId: songmid,
+    mediaId: String((si.file && si.file.media_mid) || songmid),
     duration: Number(si.interval || 0),
     artwork: buildCoverUrl(album.mid || ""),
   };
@@ -1591,6 +1663,262 @@ async function fetchQQAlbumSongsOfficial(albumMid, begin, num) {
   } catch (e) {
     return null;
   }
+}
+
+
+/**
+ * 歌手歌曲官方直连（v0.8.0 新增）
+ * musicu musichall.song_list_server GetSingerSongList，匿名可用。
+ * songList[].songInfo 与专辑歌曲同构，含 file.media_mid。
+ * @param {string} singerMid 歌手 mid
+ * @param {number} begin 起始下标
+ * @param {number} num 条数
+ * @returns {Promise<{isEnd: boolean, data: Array} | null>}
+ */
+async function fetchQQArtistSongsOfficial(singerMid, begin, num) {
+  const d = await callMusicu(
+    "musichall.song_list_server",
+    "GetSingerSongList",
+    { singerMid, order: 1, begin: begin || 0, num: num || 20 },
+    { cv: 4747474, ct: 24, uin: 0 },
+    8000
+  );
+  if (!d || !Array.isArray(d.songList)) return null;
+  const data = d.songList
+    .map((x) => normalizeMusicuAlbumSong(x && x.songInfo))
+    .filter((x) => x && x.id);
+  const total = Number(d.totalNum || 0);
+  return {
+    isEnd: total > 0 ? (begin || 0) + data.length >= total : data.length < (num || 20),
+    data,
+  };
+}
+
+/**
+ * 歌手专辑官方直连（v0.8.0 新增）
+ * musicu music.musichallAlbum.AlbumListServer GetAlbumList，匿名可用。
+ * albumList 字段：albumMid/albumName/singerName/publishDate。
+ * @param {string} singerMid 歌手 mid
+ * @param {number} begin 起始下标
+ * @param {number} num 条数
+ * @returns {Promise<{isEnd: boolean, data: Array} | null>}
+ */
+async function fetchQQArtistAlbumsOfficial(singerMid, begin, num) {
+  const d = await callMusicu(
+    "music.musichallAlbum.AlbumListServer",
+    "GetAlbumList",
+    {
+      singerMid,
+      order: 0,
+      begin: begin || 0,
+      num: num || 20,
+      songNumTag: 0,
+      singerID: 0,
+    },
+    { cv: 4747474, ct: 24, uin: 0 },
+    8000
+  );
+  if (!d || !Array.isArray(d.albumList)) return null;
+  const data = d.albumList.map(normalizeAlbum).filter((x) => x && x.id);
+  const total = Number(d.total || 0);
+  return {
+    isEnd: total > 0 ? (begin || 0) + data.length >= total : data.length < (num || 20),
+    data,
+  };
+}
+
+/**
+ * 榜单目录官方直连（v0.8.0 新增）
+ * musicu musicToplist.ToplistInfoServer GetAll。返回分组结构与
+ * getTopLists 原有形状一致，并保留 period 供详情接口使用。
+ * @returns {Promise<Array | null>}
+ */
+async function fetchQQToplistDirectoryOfficial() {
+  const d = await callMusicu(
+    "musicToplist.ToplistInfoServer",
+    "GetAll",
+    {},
+    { cv: 4747474, ct: 24, uin: 0 },
+    8000
+  );
+  if (!d || !Array.isArray(d.group)) return null;
+  const groups = d.group
+    .map((group) => ({
+      title: group.groupName || "QQ音乐榜单",
+      data: (Array.isArray(group.toplist) ? group.toplist : [])
+        .map((top) => {
+          const cover = buildCoverUrl(
+            top.frontPicUrl ||
+              top.mbFrontPicUrl ||
+              top.musichallPicUrl ||
+              top.headPicUrl ||
+              ""
+          );
+          return {
+            id: String(top.topId),
+            title: top.title || top.musichallTitle || "未知榜单",
+            coverImg: cover,
+            artwork: cover,
+            description:
+              top.intro ||
+              (top.updateTime ? "更新于 " + top.updateTime : ""),
+            period: top.period || "",
+            _period: top.period || "",
+          };
+        })
+        .filter((x) => x.id && x.id !== "undefined"),
+    }))
+    .filter((g) => g.data.length);
+  return groups.length ? groups : null;
+}
+
+/**
+ * 榜单详情官方直连（v0.8.0 新增）
+ * musicu musicToplist.ToplistInfoServer GetDetail。接口只有 num
+ * 没有 begin：第 N 页请求 num=100*N 后切出本页（榜单最多约 300 首，
+ * 成本可接受）；songInfoList 含 file.media_mid。
+ * @param {string|number} topid 榜单 id
+ * @param {number} page 页码（每页 100 条）
+ * @param {string} period 榜单期号（可空）
+ * @returns {Promise<object | null>}
+ */
+async function fetchQQToplistDetailOfficial(topid, page, period) {
+  const pageNo = page && page > 0 ? page : 1;
+  const pageSize = 100;
+  const want = pageNo * pageSize;
+  let d = await callMusicu(
+    "musicToplist.ToplistInfoServer",
+    "GetDetail",
+    { topid: Number(topid) || topid, num: want, period: period || "" },
+    { cv: 4747474, ct: 24, uin: 0 },
+    8000
+  );
+  // period 过期/不匹配时回空，清空 period 再试一次
+  if ((!d || !Array.isArray(d.songInfoList) || !d.songInfoList.length) && period) {
+    d = await callMusicu(
+      "musicToplist.ToplistInfoServer",
+      "GetDetail",
+      { topid: Number(topid) || topid, num: want, period: "" },
+      { cv: 4747474, ct: 24, uin: 0 },
+      8000
+    );
+  }
+  if (!d || !Array.isArray(d.songInfoList)) return null;
+  const all = d.songInfoList
+    .map((x) => normalizeMusicuAlbumSong(x))
+    .filter((x) => x && x.id);
+  const begin = (pageNo - 1) * pageSize;
+  const data = all.slice(begin, begin + pageSize);
+  const info = d.data || {};
+  const total = Number(info.totalNum || 0);
+  return {
+    isEnd: total > 0 ? begin + data.length >= total : all.length < want,
+    title: info.title || "",
+    coverImg: buildCoverUrl(
+      info.frontPicUrl || info.mbFrontPicUrl || info.musichallPicUrl || ""
+    ),
+    description: info.intro || "",
+    period: info.period || period || "",
+    data,
+  };
+}
+
+/**
+ * 歌单详情官方直连（v0.8.0 新增）
+ * musicu music.srfDissInfo.aiDissInfo uniform_get_Dissinfo，
+ * song_begin/song_num 真分页，不受旧 DissInfo 约 511 首上限。
+ * songlist 条目与 songInfo 同构，含 file.media_mid。
+ * @param {string|number} dissid 歌单 id
+ * @param {number} begin 起始下标
+ * @param {number} num 条数
+ * @returns {Promise<object | null>}
+ */
+async function fetchQQPlaylistOfficial(dissid, begin, num) {
+  const d = await callMusicu(
+    "music.srfDissInfo.aiDissInfo",
+    "uniform_get_Dissinfo",
+    {
+      disstid: Number(dissid) || dissid,
+      userinfo: 1,
+      tag: 1,
+      orderlist: 1,
+      song_begin: begin || 0,
+      song_num: num || 30,
+      onlysonglist: 0,
+    },
+    { cv: 4747474, ct: 24, uin: 0 },
+    8000
+  );
+  if (!d || Number(d.code) !== 0 || !Array.isArray(d.songlist)) return null;
+  const dir = d.dirinfo || {};
+  const musicList = d.songlist
+    .map((x) => normalizeMusicuAlbumSong(x))
+    .filter((x) => x && x.id);
+  const total = Number(dir.songnum || d.total_song_num || 0);
+  return {
+    title: dir.title || "",
+    artist: dir.host_nick || (dir.creator && dir.creator.nick) || "",
+    coverImg: buildCoverUrl(dir.picurl || dir.picurl2 || ""),
+    description: dir.desc || "",
+    total,
+    isEnd:
+      total > 0
+        ? (begin || 0) + musicList.length >= total
+        : musicList.length < (num || 30),
+    musicList,
+  };
+}
+
+/**
+ * 导入歌单官方分页拉全量（v0.8.0 新增）
+ * 先拉第一页拿总数，再分批并行拉其余页（每页 100 首、每批 5 页，
+ * 上限 5000 首防失控）；任一页失败则整体返回 null 落回原有链路，
+ * 不给用户残缺歌单。
+ * @param {string|number} dissid 歌单 id
+ * @returns {Promise<Array | null>}
+ */
+async function fetchQQPlaylistAllOfficial(dissid) {
+  const pageSize = 100;
+  const first = await fetchQQPlaylistOfficial(dissid, 0, pageSize);
+  if (!first || !first.musicList.length) return null;
+  const total = Math.min(first.total || first.musicList.length, 5000);
+  if (first.musicList.length >= total) return first.musicList;
+  const begins = [];
+  for (let b = pageSize; b < total; b += pageSize) begins.push(b);
+  const pages = [first.musicList];
+  for (let i = 0; i < begins.length; i += 5) {
+    const batch = begins.slice(i, i + 5);
+    const results = await Promise.all(
+      batch.map((b) => fetchQQPlaylistOfficial(dissid, b, pageSize))
+    );
+    for (const r of results) {
+      if (!r || !r.musicList.length) return null;
+      pages.push(r.musicList);
+    }
+  }
+  return pages.flat();
+}
+
+/**
+ * 单曲详情官方直连（v0.8.0 新增）
+ * musicu music.pf_song_detail_svr get_song_detail_yqq，
+ * track_info 含数字 id 与 file.media_mid。失败返回 null。
+ * @param {string} songmid QQ songmid
+ * @param {number} [timeout] 超时毫秒
+ * @returns {Promise<object | null>} 归一化歌曲对象
+ */
+async function fetchQQSongDetailOfficial(songmid, timeout) {
+  if (!songmid || /^\d+$/.test(String(songmid))) return null;
+  const d = await callMusicu(
+    "music.pf_song_detail_svr",
+    "get_song_detail_yqq",
+    { song_type: 0, song_mid: String(songmid) },
+    { ct: 19, cv: 1859, uin: 0 },
+    timeout || 5000
+  );
+  const track = d && d.track_info;
+  if (!track || !track.mid) return null;
+  return normalizeMusicuAlbumSong(track);
 }
 
 /**
@@ -1868,7 +2196,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.7.6",
+  version: "0.8.0",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -2090,14 +2418,28 @@ module.exports = {
    * 点名举例就是封面图。之前四个插件里只有 QQ 没有这个方法：
    * 搜索结果若无封面（如中转返回缺 albummid），播放时没有任何地方补封面，
    * 播放页只剩占位图——0.5.12/0.5.13 只改了封面 URL 的协议和 host，
-   * 字段本身是空的就无从改起。现按 songmid 调官方
-   * fcg_play_single_song.fcg 取 album.mid，再经自家封面代理拼封面；
-   * 取不到就回填原有封面，不抛错、不阻塞播放。
+   * 字段本身是空的就无从改起。v0.8.0 先按 songmid 调 musicu
+   * 单曲详情补封面/标题/歌手/专辑/时长/songId/mediaId，失败再
+   * 落回 fcg_play_single_song 取 album.mid；取不到就回填原有
+   * 封面，不抛错、不阻塞播放。
    */
   async getMusicInfo(song) {
     const songmid = song && song.id;
     const fallback = (song && song.artwork) || "";
     if (!songmid) return { artwork: fallback };
+    const detail = await fetchQQSongDetailOfficial(songmid, 5000);
+    if (detail && (detail.artwork || detail.title)) {
+      return {
+        artwork: detail.artwork || fallback,
+        title: detail.title,
+        artist: detail.artist,
+        album: detail.album,
+        albumId: detail.albumId,
+        duration: detail.duration,
+        songId: detail.songId,
+        mediaId: detail.mediaId,
+      };
+    }
     try {
       const response = await axios.get(
         "https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg",
@@ -2339,13 +2681,32 @@ module.exports = {
 
   /**
    * 获取歌单详情：分页拉取歌单内歌曲
-   * v0.5.9：主路中转 songlist（带重试），失败时走旧 DissInfo 兜底
+   * v0.8.0：主路 musicu uniform_get_Dissinfo 官方分页，失败时
+   * 静默落回中转 songlist（带重试），再失败走旧 DissInfo 兜底
    * （一次返回整张歌单，首翻页 isEnd=true；翻页无更多数据）。
    * @param {{id: string, title?: string, coverImg?: string, artwork?: string}} sheet
    * @param {number} page 页码（每页 30 条）
    */
   async getMusicSheetInfo(sheet, page) {
     const begin = ((page || 1) - 1) * 30;
+    const official = await fetchQQPlaylistOfficial(sheet.id, begin, 30);
+    if (official && official.musicList.length) {
+      return {
+        isEnd: official.isEnd,
+        sheetItem: {
+          id: String(sheet.id),
+          platform: PLATFORM,
+          title: official.title || sheet.title || "未知歌单",
+          artist: official.artist || "",
+          coverImg: official.coverImg || sheet.coverImg,
+          artwork: official.coverImg || sheet.artwork,
+          description:
+            official.description ||
+            (official.total ? "共 " + official.total + " 首" : ""),
+        },
+        musicList: official.musicList,
+      };
+    }
     // v0.5.7：走重试（中转间歇空返回，实测 p1 曾 0 首、重试即 30 首）
     const body = await callApiRetry(
       "songlist",
@@ -2414,8 +2775,9 @@ module.exports = {
   /**
    * 获取歌手作品
    * v0.5.6：改按 total_song/total_album 算 isEnd，不再写死 true。
-   * v0.5.9：中转失败时走官方搜歌/搜专辑按歌手名过滤兜底（musicu 歌手模块需登录，
-   * 匿名调返回 500003；官方搜索可匿名）。
+   * v0.8.0：主路 musicu 歌手歌曲/专辑官方模块（匿名可用，推翻
+   * 旧“需登录”结论）；官方失败时静默落回中转，再失败走官方
+   * 搜歌/搜专辑按歌手名过滤兜底。
    * @param {{id: string, _singerMid?: string, artist?: {id: string}, name?: string}} artist 歌手对象
    * @param {number} page 页码
    * @param {string} category "album" 拉专辑，其他拉歌曲
@@ -2431,6 +2793,14 @@ module.exports = {
     const name = artist.name || artist.title || "";
 
     if (category === "album") {
+      const officialAlbums = await fetchQQArtistAlbumsOfficial(
+        singerMid,
+        (pageNo - 1) * pageSize,
+        pageSize
+      );
+      if (officialAlbums && officialAlbums.data.length) {
+        return officialAlbums;
+      }
       const body = await callSingerApi(
         "singer/album",
         { singermid: singerMid, pageNo, pageSize },
@@ -2455,6 +2825,14 @@ module.exports = {
       return { isEnd: true, data: [] };
     }
 
+    const officialSongs = await fetchQQArtistSongsOfficial(
+      singerMid,
+      (pageNo - 1) * pageSize,
+      pageSize
+    );
+    if (officialSongs && officialSongs.data.length) {
+      return officialSongs;
+    }
     const body = await callSingerApi(
       "singer/songs",
       { singermid: singerMid, num: pageSize, page: pageNo },
@@ -2509,7 +2887,13 @@ module.exports = {
       const pic = buildCoverUrl(info.pic || "")
         .replace("150x150", "300x300")
         .replace("http://", "https://");
-      const avatar = pic || artistItem.avatar || artistItem.artwork || "";
+      const avatar =
+        pic ||
+        artistItem.avatar ||
+        artistItem.artwork ||
+        "https://y.gtimg.cn/music/photo_new/T001R300x300M000" +
+          singerMid +
+          ".jpg";
       const songs = extractSongList(body).map(normalizeSong).filter(Boolean);
       // 专辑列表（失败不阻塞）
       let albums = [];
@@ -2586,8 +2970,9 @@ module.exports = {
    * 支持两种输入：
    *   1. https://y.qq.com/n/ryqq/songDetail/0039MnYb0qxYhV → 抽出 songmid
    *   2. 纯 songmid 字符串（10~20 位字母数字）
-   * v0.5.9：用 fcg_play_single_song 把占位元信息（"QQ音乐歌曲"）补成
-   * 真标题/歌手/专辑/封面；失败仍返回占位，不抛错。
+   * v0.8.0：先用 musicu 单曲详情把占位元信息（"QQ音乐歌曲"）补成
+   * 真标题/歌手/专辑/封面/mediaId，失败落回 fcg_play_single_song；
+   * 全失败仍返回占位，不抛错。
    * @param {string} input
    */
   async importMusicItem(input) {
@@ -2611,7 +2996,22 @@ module.exports = {
       artist: "",
       artwork: "",
     };
-    // 补真元信息：官方 fcg_play_single_song（失败留占位，不抛错）
+    // 补真元信息：musicu 单曲详情优先（失败落回旧接口/占位，不抛错）
+    const detail = await fetchQQSongDetailOfficial(songmid, 8000);
+    if (detail && detail.id) {
+      return {
+        id: detail.id,
+        songId: detail.songId,
+        mediaId: detail.mediaId,
+        platform: PLATFORM,
+        title: detail.title || "QQ音乐歌曲",
+        artist: detail.artist || "",
+        album: detail.album || "",
+        albumId: detail.albumId || "",
+        duration: detail.duration || 0,
+        artwork: detail.artwork || "",
+      };
+    }
     try {
       const response = await axios.get(
         "https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg",
@@ -2630,7 +3030,7 @@ module.exports = {
         return {
           id: String(d.mid),
           songId: String(d.id || ""),
-          mediaId: String(d.mid),
+          mediaId: String((d.file && d.file.media_mid) || d.mid),
           platform: PLATFORM,
           title: d.name || "QQ音乐歌曲",
           artist: singer || "",
@@ -2700,7 +3100,12 @@ module.exports = {
 
     // 走歌单接口
     if (sheetId) {
-      // v0.5.7：走重试（中转间歇空返回）
+      // v0.8.0：官方 uniform_get_Dissinfo 分页拉全量（突破旧约 511 首上限）
+      const officialAll = await fetchQQPlaylistAllOfficial(sheetId);
+      if (officialAll && officialAll.length) {
+        return officialAll;
+      }
+      // 中转兜底：走重试（中转间歇空返回）
       const body = await callApiRetry(
         "songlist",
         { id: sheetId },
@@ -2750,11 +3155,16 @@ module.exports = {
   },
 
   /**
-   * 榜单分组列表：调用后端 top/category 拿到所有榜单分类
-   * v0.5.9：中转失败时用内置主榜单兜底（topId 与旧榜单接口兼容）。
+   * 榜单分组列表
+   * v0.8.0：主路 musicu ToplistInfoServer GetAll 官方目录；
+   * 失败静默落回中转 top/category，再失败用内置主榜单兜底。
    */
   async getTopLists() {
-    // v0.5.7：走重试（中转间歇空返回）
+    const official = await fetchQQToplistDirectoryOfficial();
+    if (official && official.length) {
+      return official;
+    }
+    // 中转兜底：走重试（中转间歇空返回）
     const body = await callApiRetry(
       "top/category",
       undefined,
@@ -2783,12 +3193,34 @@ module.exports = {
 
   /**
    * 榜单详情：拉取榜单内歌曲（每页 100 条）
-   * v0.5.9：中转失败时走旧 fcg_v8_toplist_cp 兜底。
-   * @param {{id: string|number, title?: string, coverImg?: string, description?: string}} top
+   * v0.8.0：主路 musicu ToplistInfoServer GetDetail 官方详情；
+   * 失败静默落回中转 top，再失败走旧 fcg_v8_toplist_cp 兜底。
+   * @param {{id: string|number, title?: string, coverImg?: string, description?: string, period?: string, _period?: string}} top
    * @param {number} page 页码
    */
   async getTopListDetail(top, page) {
-    // v0.5.7：走重试（中转间歇空返回）
+    const official = await fetchQQToplistDetailOfficial(
+      top.id || 4,
+      page || 1,
+      top._period || top.period || ""
+    );
+    if (official && official.data.length) {
+      return {
+        isEnd: official.isEnd,
+        topListItem: {
+          id: String(top.id),
+          platform: PLATFORM,
+          title: official.title || top.title || "QQ音乐榜单",
+          coverImg: official.coverImg || top.coverImg || "",
+          artwork: official.coverImg || top.artwork || top.coverImg || "",
+          description: official.description || top.description || "",
+          period: official.period || top.period || "",
+          _period: official.period || top._period || "",
+        },
+        musicList: official.data,
+      };
+    }
+    // 中转兜底：走重试（中转间歇空返回）
     const body = await callApiRetry(
       "top",
       { id: top.id || 4, pageSize: 100, pageNo: page || 1 },

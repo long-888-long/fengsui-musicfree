@@ -1,5 +1,5 @@
 /**
- * kw.js — 风誰·酷我 插件（风誰制作 · 二开专用版 v0.3.3）
+ * kw.js — 风誰·酷我 插件（风誰制作 · 二开专用版 v0.4.0）
  * ------------------------------------------------------------------
  * 风誰制作，仅供个人使用。
  * 本插件是在 Z·酷我原版（wenshao 原作，Super Z 反编译）基础上
@@ -19,21 +19,38 @@
  *      music/album/sheet/artist 四种类型，分页，带真实时长
  *      与 formats；r.s 失败回退 FreeAPI /search）
  *   2. 多音质播放（flac / 320 / 128）
- *   3. LRC 歌词获取（v0.2.2 起含翻译：中转 LRC 自带交错翻译行）
+ *   3. LRC 歌词获取（v0.4.0 起官方 mlyric 优先、FreeAPI 兜底；
+ *      含翻译：LRC 自带交错翻译行）
  *   4. 单曲元信息补全（v0.3.0 起封面改写 800 尺寸）
  *   5. 榜单（v0.2.0 新增）：官方榜单目录 + 榜单详情
- *   6. 歌曲评论（v0.2.1 新增，待真机验证）：走酷我官方评论接口
- *      （非 FreeAPI 上游），主路 comment.kuwo.cn/com.s，后备
- *      www.kuwo.cn/api/www/comment/getComments
+ *   6. 歌曲评论（v0.4.0 修通）：走酷我官方 App 评论接口
+ *      ncomment.kuwo.cn/com.s（完整参数集，start/count 翻页）
  *   7. 专辑与歌手（v0.3.0 新增）：getAlbumInfo / getArtistWorks
  *   8. 真实歌单（v0.3.0 新增）：importMusicSheet /
- *      getMusicSheetInfo（歌单详情页 SSR 前 20 首）
+ *      getMusicSheetInfo（v0.4.0 起 bd-api 全量分页，
+ *      SSR 前 20 首作兜底）
  *   9. 推荐歌单（v0.3.0 新增）：getRecommendSheetTags /
  *      getRecommendSheetsByTag
  *  10. 播放兜底（v0.3.1 新增）：FreeAPI 失败时走酷我官方
  *      mobi.s 直连（type=convert_url_with_sign，服务端签名），
  *      带试听门禁（回包 duration 与已知时长不匹配即丢弃）。
  * ------------------------------------------------------------------
+ * v0.4.0 改动（2026-12-12，大更新，升第二位；可靠性方案酷我部分）：
+ *   1. 评论修通：旧参数集少了 App 接口必需参数（aapiver/prod/
+ *      digest/msgflag/newver），酷我才回 code 600，不是 IP 被拦。
+ *      改走 ncomment.kuwo.cn/com.s 完整参数集（借鉴 LX Music
+ *      kw/comment 手法），start/count 翻页，Dalvik UA；点赞读
+ *      like_num，总数读 comments_counts。已死的 www 评论后备删除。
+ *      VM 实测稻香 code 200、13198 条评论，翻页正常。
+ *   2. 歌词官方优先：mlyric.kuwo.cn/mobi.s（lrcx=0 普通 LRC），
+ *      回包 TP 头 + zlib + base64 + XOR "yeelion"；沙箱无 zlib，
+ *      自带纯 JS DEFLATE 解压器（与风誰·酷狗 KRC 同款实现）。
+ *      官方 LRC 同带交错翻译行，extractKwTranslation 不变；
+ *      官方失败静默落 FreeAPI /lrc。
+ *   3. 歌单全量分页：bd-api.kuwo.cn musicList（每页 80 首，
+ *      带时长/封面）+ playlist/info 元信息，解决 SSR 只给
+ *      前 20 首；bd-api 失败时第一页回落旧 SSR 路径。
+ *   4. 播放链与 0.3.5 fail-closed 试听门禁一字未动。
  * v0.3.2 改动（2026-11-28，小更新，升第三位；skill 审计修）：
  *   1. getMediaSource 失败处理改回抛错：两层都拿不到时
  *      throw new Error("获取播放链接失败")，与网易云/酷狗/
@@ -167,21 +184,13 @@
  *      同字节），非 /star/* 的 kwcdn 地址保留 http。
  *   6. 音乐搜索 r.s 失败时回退 FreeAPI /search（老路），
  *      播放/歌词/详情/榜单/评论逻辑一字未动。
- * 评论（v0.2.1 新增，待真机验证）：原版就没有 getMusicComments；
- *   2026-11-22 服务器侧实测了全部能想到的评论路线，均无真实
- *   数据返回：① comment.kuwo.cn/com.s（经典接口，5 种参数组合、
- *   2 首歌）均 code 600“评论失败”；② kuwo.cn/www.kuwo.cn 的
- *   api/www/comment/getComments 与 getHotComments（GET/POST、
- *   自生成 kw_token + csrf 头、reqId、plat、Origin、Hm cookie
- *   全套组合）均 "The request is illegal!"，且连最基础的
- *   musicInfo 接口也同样被拒——整个 api/www/* 在服务器侧被拦，
- *   不是缺参数；③ wapi.kuwo.cn 404；④ 歌曲详情页 SSR 数据里
- *   没有评论；⑤ FreeAPI 文档（/freeapi/api/docs）酷我只有
- *   搜/详情/歌词/播放/流播 5 个接口，无评论；⑥ 维护中的开源库
- *   music-lib（guohuiyuan）酷我模块也没有评论实现。服务器出口
- *   IP 被酷我标记（榜单页 SSR 一半概率直接 500），手机端住宅
- *   IP 上评论接口有可能通——本版先把接口接上，等用户真机验证，
- *   通了就留着，不通再撤。服务器侧验证预期仍失败，属正常。
+ * 评论（v0.2.1 新增，v0.4.0 修通）：原版就没有 getMusicComments；
+ *   2026-11-22 旧参数集（type/sid/page/rows/f/uid）实测 code 600、
+ *   www 接口 "The request is illegal!"，当时误判为出口 IP 被标记；
+ *   2026-12-12 扒 LX Music kw/comment 确认是少了 App 接口必需
+ *   参数（aapiver/prod/digest/msgflag/newver），补齐后
+ *   ncomment.kuwo.cn/com.s VM 实测 code 200 真实评论，
+ *   无需登录/token/cookie/签名。手机端待真机验收。
  * 搜索结果无时长：上游 /search 只返回 id/歌名/歌手/封面，没有
  *   duration 字段，搜索结果 duration 为 0（原版同样为 0）；
  *   播放/详情时 getMusicInfo 会从 /song/{id} 取回真实秒数。
@@ -275,14 +284,18 @@ const KW_BANG_SONGS = "https://kbangserver.kuwo.cn/ksong.s";
 const KW_TOP_PAGE_SIZE = 30;
 
 
-// 评论接口（v0.2.1 新增，待真机验证）：主路 comment.kuwo.cn/com.s
-// 经典接口，后备 www.kuwo.cn/api/www/comment/getComments。
-// 服务器侧两路均被拦（code 600 / "The request is illegal!"），
-// 疑似出口 IP 被标记；手机住宅 IP 有可能通，等真机验证。
-const KW_COMMENT_CLASSIC = "https://comment.kuwo.cn/com.s";
-const KW_COMMENT_CLASSIC_HTTP = "http://comment.kuwo.cn/com.s";
-const KW_COMMENT_WWW = "https://www.kuwo.cn/api/www/comment/getComments";
+// 评论接口（v0.4.0 修通）：酷我官方 App 评论接口
+// ncomment.kuwo.cn/com.s，必须带完整参数集（aapiver/prod/
+// digest/msgflag/newver），少一个就回 code 600；start/count
+// 翻页。无需登录/token/cookie/签名，VM 实测 code 200。
+const KW_COMMENT = "https://ncomment.kuwo.cn/com.s";
+const KW_COMMENT_UA = "Dalvik/2.1.0 (Linux; U; Android 9;)";
 const KW_COMMENT_PAGE_SIZE = 20;
+
+// v0.4.0：官方歌词 mlyric（lrcx=0 普通 LRC，回包 TP 头 +
+// zlib + base64 + XOR "yeelion"）与 bd-api 歌单全量分页。
+const KW_MLYRIC = "https://mlyric.kuwo.cn/mobi.s";
+const KW_BD_API = "https://bd-api.kuwo.cn/api/service/playlist";
 
 
 /**
@@ -1137,7 +1150,10 @@ function normalizeKwComment(raw) {
       raw.u_pic || raw.upic || raw.avatar || raw.user_pic || raw.head_pic || ""
     ),
     comment: String(raw.msg || raw.content || raw.comment || raw.text || ""),
-    like: Number(raw.like || raw.like_count || raw.praise || raw.likeNum || 0) || 0,
+    like:
+      Number(
+        raw.like_num || raw.like || raw.like_count || raw.praise || raw.likeNum || 0
+      ) || 0,
     createAt: t0 > 0 && t0 < 1e12 ? t0 * 1000 : t0,
     location: String(raw.ip || raw.location || raw.area || raw.city || ""),
   };
@@ -1158,14 +1174,6 @@ function extractKwCommentRows(body) {
 }
 
 
-/**
- * 评论主路：comment.kuwo.cn/com.s 经典接口
- * （type=get_comment，sid=歌曲数字 id，page/rows 翻页）。
- * https 不通再试 http；回包无列表或明确失败返回 null。
- * @param {string} sid 歌曲数字 id
- * @param {number} pageNo 页码（从 1 开始）
- * @returns {Promise<{rows: Array, total: number}|null>}
- */
 const CJK_RE = /[㐀-䶿一-鿿豈-﫿]/;
 const LRC_LINE_RE = /^\[(\d+:\d+(?:\.\d+)?)\]\s*(.*)$/;
 
@@ -1204,93 +1212,341 @@ function extractKwTranslation(rawLrc) {
   }
 }
 
-async function fetchKwCommentsClassic(sid, pageNo) {
-  const params = {
-    type: "get_comment",
-    sid: String(sid),
-    page: pageNo,
-    rows: KW_COMMENT_PAGE_SIZE,
-    f: "web",
-    uid: "0",
-  };
-  for (const base of [KW_COMMENT_CLASSIC, KW_COMMENT_CLASSIC_HTTP]) {
-    try {
-      const resp = await axios.get(base, {
-        params,
-        headers: { "User-Agent": UA, Referer: "https://www.kuwo.cn/" },
-        timeout: 10000,
-      });
-      const body = resp.data || {};
-      const rows = extractKwCommentRows(body);
-      if (!rows) continue;
-      // 有 code 字段时只认 200；没 code 字段但有列表的也认
-      if (body.code !== undefined && Number(body.code) !== 200) continue;
-      const total =
-        Number(
-          (body.data && (body.data.total || body.data.count)) ||
-            body.total ||
-            body.count ||
-            0
-        ) || 0;
-      return { rows, total };
-    } catch (e) {
-      // 换下一条路
+/** base64 解码（不依赖环境自带 atob，自己实现才稳妥；与风誰·酷狗同款） */
+function kwB64Decode(str) {
+  const tbl = {};
+  const alpha =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (let i = 0; i < 64; i++) tbl[alpha[i]] = i;
+  str = String(str || "").replace(/[^A-Za-z0-9+/=]/g, "");
+  const out = [];
+  for (let i = 0; i < str.length; i += 4) {
+    const a = tbl[str[i]];
+    const b = tbl[str[i + 1]];
+    const c = str[i + 2] === "=" ? 0 : tbl[str[i + 2]];
+    const d = str[i + 3] === "=" ? 0 : tbl[str[i + 3]];
+    out.push((a << 2) | (b >> 4));
+    if (str[i + 2] !== "=") out.push(((b & 15) << 4) | (c >> 2));
+    if (str[i + 3] !== "=") out.push(((c & 3) << 6) | d);
+  }
+  return new Uint8Array(out);
+}
+
+/** DEFLATE 解压（RFC 1951，纯 JS 实现；输入是去掉 zlib 头的原始 deflate 流） */
+function kwInflate(data) {
+  const LEN_BASE = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+  const LEN_EXT = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+  const DIST_BASE = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+  const DIST_EXT = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+  let pos = 0;
+  let bitBuf = 0;
+  let bitCnt = 0;
+  function bits(n) {
+    while (bitCnt < n) {
+      bitBuf |= data[pos++] << bitCnt;
+      bitCnt += 8;
+    }
+    const v = bitBuf & ((1 << n) - 1);
+    bitBuf >>>= n;
+    bitCnt -= n;
+    return v;
+  }
+  // 按码长建规范 Huffman 表
+  function build(lengths) {
+    let maxBits = 0;
+    for (const l of lengths) if (l > maxBits) maxBits = l;
+    const blCount = new Array(maxBits + 1).fill(0);
+    for (const l of lengths) if (l) blCount[l]++;
+    const nextCode = new Array(maxBits + 1).fill(0);
+    let code = 0;
+    for (let b = 1; b <= maxBits; b++) {
+      code = (code + blCount[b - 1]) << 1;
+      nextCode[b] = code;
+    }
+    const table = Object.create(null);
+    for (let i = 0; i < lengths.length; i++) {
+      const len = lengths[i];
+      if (len) {
+        table[len + ":" + nextCode[len]] = i;
+        nextCode[len]++;
+      }
+    }
+    return { table, maxBits };
+  }
+  function decode(huff) {
+    let code = 0;
+    let len = 0;
+    for (;;) {
+      code = (code << 1) | bits(1);
+      len++;
+      const sym = huff.table[len + ":" + code];
+      if (sym !== undefined) return sym;
+      if (len > huff.maxBits) throw new Error("bad huffman code");
     }
   }
-  return null;
+  const out = [];
+  for (;;) {
+    const bfinal = bits(1);
+    const btype = bits(2);
+    if (btype === 0) {
+      // 存储块：对齐到字节边界，直接抄
+      bitBuf = 0;
+      bitCnt = 0;
+      const len = data[pos] | (data[pos + 1] << 8);
+      pos += 4;
+      for (let i = 0; i < len; i++) out.push(data[pos++]);
+    } else {
+      let litHuff;
+      let distHuff;
+      if (btype === 1) {
+        // 固定 Huffman 表
+        const litLen = new Array(288).fill(0);
+        for (let i = 0; i < 144; i++) litLen[i] = 8;
+        for (let i = 144; i < 256; i++) litLen[i] = 9;
+        for (let i = 256; i < 280; i++) litLen[i] = 7;
+        for (let i = 280; i < 288; i++) litLen[i] = 8;
+        litHuff = build(litLen);
+        distHuff = build(new Array(30).fill(5));
+      } else if (btype === 2) {
+        // 动态 Huffman 表
+        const hlit = bits(5) + 257;
+        const hdist = bits(5) + 1;
+        const hclen = bits(4) + 4;
+        const order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+        const clLen = new Array(19).fill(0);
+        for (let i = 0; i < hclen; i++) clLen[order[i]] = bits(3);
+        const clHuff = build(clLen);
+        const total = hlit + hdist;
+        const lengths = new Array(total).fill(0);
+        let i = 0;
+        while (i < total) {
+          const sym = decode(clHuff);
+          if (sym < 16) {
+            lengths[i++] = sym;
+          } else if (sym === 16) {
+            const rep = bits(2) + 3;
+            const prev = lengths[i - 1];
+            for (let j = 0; j < rep; j++) lengths[i++] = prev;
+          } else if (sym === 17) {
+            const rep = bits(3) + 3;
+            for (let j = 0; j < rep; j++) lengths[i++] = 0;
+          } else {
+            const rep = bits(7) + 11;
+            for (let j = 0; j < rep; j++) lengths[i++] = 0;
+          }
+        }
+        litHuff = build(lengths.slice(0, hlit));
+        distHuff = build(lengths.slice(hlit));
+      } else {
+        throw new Error("bad btype " + btype);
+      }
+      for (;;) {
+        const sym = decode(litHuff);
+        if (sym === 256) break; // 块结束
+        if (sym < 256) {
+          out.push(sym);
+        } else {
+          const li = sym - 257;
+          const len = LEN_BASE[li] + bits(LEN_EXT[li]);
+          const dsym = decode(distHuff);
+          const dist = DIST_BASE[dsym] + bits(DIST_EXT[dsym]);
+          for (let j = 0; j < len; j++) out.push(out[out.length - dist]);
+        }
+      }
+    }
+    if (bfinal) break;
+  }
+  return new Uint8Array(out);
+}
+
+/** 把 Uint8Array 按 UTF-8 解成字符串（不依赖 TextDecoder，自己实现才稳妥） */
+function kwUtf8Decode(bytes) {
+  let s = "";
+  let i = 0;
+  while (i < bytes.length) {
+    const b = bytes[i++];
+    if (b < 0x80) {
+      s += String.fromCharCode(b);
+    } else if ((b & 0xe0) === 0xc0) {
+      s += String.fromCharCode(((b & 0x1f) << 6) | (bytes[i++] & 0x3f));
+    } else if ((b & 0xf0) === 0xe0) {
+      s += String.fromCharCode(
+        ((b & 0x0f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f)
+      );
+    } else {
+      const cp =
+        ((b & 0x07) << 18) |
+        ((bytes[i++] & 0x3f) << 12) |
+        ((bytes[i++] & 0x3f) << 6) |
+        (bytes[i++] & 0x3f);
+      const c = cp - 0x10000;
+      s += String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff));
+    }
+  }
+  return s;
 }
 
 
 /**
- * 评论后备：www.kuwo.cn/api/www/comment/getComments。
- * 先尽力取首页 cookie（kw_token / csrf，8 秒超时，拿不到
- * 也不阻塞），再调接口；被拦或无数据返回 null。
+ * v0.4.0：官方歌词 mlyric 解码。回包格式（2026-12-12 实测）：
+ * "TP=content\r\nlrcx=1\r\n\r\n" 头 + zlib 流；inflate 后是
+ * base64 文本，base64 解码再逐字节 XOR "yeelion" 得普通 LRC
+ * （lrcx=0；lrcx=1 是逐字时间戳版，不用）。官方 LRC 同带
+ * 交错翻译行，extractKwTranslation 照常抽。解不开返回 null，
+ * 调用方静默落 FreeAPI。
+ * @param {string} rid 歌曲数字 id
+ * @returns {Promise<string|null>} LRC 文本或 null
+ */
+async function fetchKwOfficialLyric(rid) {
+  try {
+    const resp = await axios.get(KW_MLYRIC, {
+      params: { f: "web", type: "lyric", lrcx: 0, rid: String(rid), encode: "utf8" },
+      headers: { "User-Agent": UA },
+      timeout: 8000,
+      responseType: "arraybuffer",
+    });
+    let bytes = new Uint8Array(resp.data);
+    // 去掉 "TP=content\r\nlrcx=1\r\n\r\n" 头（找 \r\n\r\n 分隔）
+    for (let i = 0; i + 3 < Math.min(bytes.length, 64); i++) {
+      if (bytes[i] === 13 && bytes[i + 1] === 10 && bytes[i + 2] === 13 && bytes[i + 3] === 10) {
+        bytes = bytes.slice(i + 4);
+        break;
+      }
+    }
+    // zlib 包：2 字节头 + deflate 流 + 4 字节校验
+    if (bytes.length < 3 || bytes[0] !== 0x78) return null;
+    const b64Text = kwUtf8Decode(kwInflate(bytes.slice(2))).trim();
+    if (!b64Text) return null;
+    const raw = kwB64Decode(b64Text);
+    const key = "yeelion";
+    const plain = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      plain[i] = raw[i] ^ key.charCodeAt(i % key.length);
+    }
+    const lrc = kwUtf8Decode(plain).replace(/^\uFEFF/, "");
+    // 必须像 LRC（带时间戳行）才认，防解出乱码当歌词
+    if (!/\[\d+:\d+/.test(lrc)) return null;
+    return lrc;
+  } catch (e) {
+    return null;
+  }
+}
+
+
+/** bd-api reqId：32 位随机 hex */
+function kwBdReqId() {
+  let s = "";
+  const hex = "0123456789abcdef";
+  for (let i = 0; i < 32; i++) s += hex[Math.floor(Math.random() * 16)];
+  return s;
+}
+
+
+/**
+ * v0.4.0：归一化一条 bd-api 歌单歌曲（字段 id/name/artist/
+ * album/albumPic/duration 秒，2026-12-12 实测）。
+ * @param {object} raw 原始歌曲对象
+ * @returns {object|null} 归一化歌曲，无 id 返回 null
+ */
+function normalizeKwBdSong(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = kwNumericId(raw.id || "");
+  if (!id) return null;
+  const title = he.decode(String(raw.name || "未知歌曲")).trim();
+  const artist = he.decode(String(raw.artist || "")).trim();
+  return {
+    id,
+    platform: "风誰·酷我",
+    title: title || "未知歌曲",
+    artist: artist || "未知歌手",
+    album: he.decode(String(raw.album || "")).trim(),
+    artwork: upgradeKwCover(raw.albumPic || raw.albumPic120 || ""),
+    duration: Math.floor(Number(raw.duration || 0) || 0),
+  };
+}
+
+
+/**
+ * v0.4.0：bd-api 歌单全量分页（musicList 每页 80 首 +
+ * playlist/info 元信息，header plat:h5，2026-12-12 实测
+ * total 261 的歌单三页拉满）。失败返回 null，调用方回落 SSR。
+ * @param {string} pid 歌单纯数字 id
+ * @param {number} pageNo 页码（从 1 开始）
+ * @returns {Promise<{songs: Array, total: number, info: object|null}|null>}
+ */
+async function fetchKwBdPlaylist(pid, pageNo) {
+  const headers = { plat: "h5", "User-Agent": UA };
+  try {
+    const [listResp, infoResp] = await Promise.all([
+      axios.get(KW_BD_API + "/" + encodeURIComponent(pid) + "/musicList", {
+        params: { reqId: kwBdReqId(), source: 4, pn: pageNo, rn: KW_PL_PAGE_SIZE },
+        headers,
+        timeout: 10000,
+      }),
+      pageNo === 1
+        ? axios
+            .get(KW_BD_API + "/info/" + encodeURIComponent(pid), {
+              params: { reqId: kwBdReqId(), source: 4 },
+              headers,
+              timeout: 10000,
+            })
+            .catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    const body = listResp.data || {};
+    const data = body.data || {};
+    if (Number(body.code) !== 200 || !Array.isArray(data.list)) return null;
+    const songs = data.list.map(normalizeKwBdSong).filter(Boolean);
+    const infoBody = infoResp && infoResp.data;
+    const info =
+      infoBody && Number(infoBody.code) === 200 && infoBody.data
+        ? infoBody.data
+        : null;
+    return { songs, total: Number(data.total || 0) || 0, info };
+  } catch (e) {
+    return null;
+  }
+}
+
+
+/**
+ * 评论主路（v0.4.0 修通）：ncomment.kuwo.cn/com.s 官方 App
+ * 接口，完整参数集缺一不可（少 aapiver/f/uid 任一即 code
+ * 600，2026-12-12 实测）；start/count 翻页（start =
+ * count × (page-1)），不是 page/rows。回包
+ * {code:"200", comments:[{id,msg,u_name,u_pic,like_num,
+ * time（秒字符串）}], comments_counts}。失败返回 null。
  * @param {string} sid 歌曲数字 id
  * @param {number} pageNo 页码（从 1 开始）
  * @returns {Promise<{rows: Array, total: number}|null>}
  */
-async function fetchKwCommentsWww(sid, pageNo) {
-  let cookie = "";
-  let csrf = "";
+async function fetchKwCommentsClassic(sid, pageNo) {
   try {
-    const home = await axios.get("https://www.kuwo.cn/", {
-      headers: { "User-Agent": UA },
+    const resp = await axios.get(KW_COMMENT, {
+      params: {
+        f: "web",
+        type: "get_comment",
+        aapiver: 1,
+        prod: "kwplayer_ar_10.5.2.0",
+        digest: 15,
+        sid: String(sid),
+        start: KW_COMMENT_PAGE_SIZE * (pageNo - 1),
+        msgflag: 1,
+        count: KW_COMMENT_PAGE_SIZE,
+        newver: 3,
+        uid: 0,
+      },
+      headers: { "User-Agent": KW_COMMENT_UA },
       timeout: 8000,
     });
-    const setCookie = home.headers && home.headers["set-cookie"];
-    if (Array.isArray(setCookie)) cookie = setCookie.join("; ");
-    const m = cookie.match(/kw_token=([^;]+)/);
-    if (m) csrf = m[1];
-  } catch (e) {
-    // 拿不到 cookie 也不阻塞，继续调接口
-  }
-  try {
-    const headers = {
-      "User-Agent": UA,
-      Referer: "https://www.kuwo.cn/",
-      Origin: "https://www.kuwo.cn",
-    };
-    if (cookie) headers.Cookie = cookie;
-    if (csrf) headers.csrf = csrf;
-    const resp = await axios.get(KW_COMMENT_WWW, {
-      params: {
-        sid: String(sid),
-        type: "get_comment",
-        page: pageNo,
-        rows: KW_COMMENT_PAGE_SIZE,
-        reqId: String(Date.now()) + Math.floor(Math.random() * 1000),
-        plat: "web",
-      },
-      headers,
-      timeout: 10000,
-    });
     const body = resp.data || {};
+    if (Number(body.code) !== 200) return null;
     const rows = extractKwCommentRows(body);
     if (!rows) return null;
-    if (body.code !== undefined && Number(body.code) !== 200) return null;
     const total =
       Number(
-        (body.data && (body.data.total || body.data.count)) ||
+        body.comments_counts ||
+          (body.data && (body.data.total || body.data.count)) ||
           body.total ||
           body.count ||
           0
@@ -1396,7 +1652,7 @@ async function fetchKwMobiUrl(song, quality) {
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.3.5",
+  version: "0.4.0",
 
   primaryKey: ["id"],
 
@@ -1631,26 +1887,37 @@ module.exports = {
 
 
   /**
-   * 获取 LRC 歌词
+   * 获取 LRC 歌词（v0.4.0：官方 mlyric 优先，FreeAPI 兜底）
    * @param {{id: string}} song 歌曲对象
-   * @returns {{rawLrc: string} | null}
+   * @returns {{rawLrc: string, translation: string} | null}
    */
   async getLyric(song) {
-    const response = await axios.get(
-      API + "/song/" + encodeURIComponent(song.id) + "/lrc",
-      { timeout: 15000 }
-    );
-
-    const body = response.data;
-
-    if (!body || !body.ok || !body.data || !body.data.lrc) {
+    const rid = kwNumericId(song && song.id);
+    if (rid) {
+      const official = await fetchKwOfficialLyric(rid);
+      if (official) {
+        return {
+          rawLrc: official,
+          translation: extractKwTranslation(official),
+        };
+      }
+    }
+    try {
+      const response = await axios.get(
+        API + "/song/" + encodeURIComponent(song.id) + "/lrc",
+        { timeout: 15000 }
+      );
+      const body = response.data;
+      if (!body || !body.ok || !body.data || !body.data.lrc) {
+        return null;
+      }
+      const rawLrc = body.data.lrc;
+      // 中转 LRC 自带交错翻译行，抽出来当 translation（与网易云/
+      // 酷狗/QQ 同款返回结构）；抽不到时 translation 为空串。
+      return { rawLrc, translation: extractKwTranslation(rawLrc) };
+    } catch (e) {
       return null;
     }
-
-    const rawLrc = body.data.lrc;
-    // v0.2.2：中转 LRC 自带交错翻译行，抽出来当 translation（与网易云/
-    // 酷狗/QQ 同款返回结构）；抽不到时只返回 rawLrc，行为与旧版一致。
-    return { rawLrc, translation: extractKwTranslation(rawLrc) };
   },
 
 
@@ -1704,18 +1971,15 @@ module.exports = {
 
 
   /**
-   * 获取歌曲评论（v0.2.1 新增，待真机验证）
-   * 主路 comment.kuwo.cn/com.s 经典接口，后备
-   * www.kuwo.cn/api/www/comment/getComments；两路都失败或
-   * 无数据时干净返回空数组，不编假数据、不抛错。
-   * 服务器侧两路均被拦（code 600 / "The request is illegal!"），
-   * 预期仍失败，属正常；手机住宅 IP 有可能通，等真机验证。
+   * 获取歌曲评论（v0.4.0 修通：ncomment.kuwo.cn 官方 App
+   * 接口完整参数集，VM 实测 code 200；失败干净返回空数组，
+   * 不编假数据、不抛错）
    * @param {{id: string}} musicItem 歌曲对象
    * @param {number} page 页码（从 1 开始）
    * @returns {Promise<{isEnd: boolean, data: Array}>}
    */
   async getMusicComments(musicItem, page) {
-    const sid = String(musicItem.id || "");
+    const sid = kwNumericId(musicItem && musicItem.id);
     if (!sid) return { isEnd: true, data: [] };
     const pageNo = page && page > 0 ? page : 1;
     let got = null;
@@ -1723,13 +1987,6 @@ module.exports = {
       got = await fetchKwCommentsClassic(sid, pageNo);
     } catch (e) {
       got = null;
-    }
-    if (!got) {
-      try {
-        got = await fetchKwCommentsWww(sid, pageNo);
-      } catch (e) {
-        got = null;
-      }
     }
     if (!got) return { isEnd: true, data: [] };
     const rows = got.rows.filter((r) => r && typeof r === "object");
@@ -1828,8 +2085,8 @@ module.exports = {
   /**
    * 歌单详情（v0.2.0 新增榜单；v0.3.0 新增真实歌单）
    * 榜单（id 为 "kwbang:<sourceid>"）复用 getTopListDetail；
-   * 真实歌单（id 为 "kwlist:<pid>"）：元信息走 pl.svc，
-   * 歌曲走歌单详情页 SSR（前 20 首，isEnd=true）。
+   * 真实歌单（id 为 "kwlist:<pid>"）：v0.4.0 起 bd-api
+   * 全量分页优先，失败回落 pl.svc 元信息 + SSR 前 20 首。
    * @param {{id?: string, title?: string, artist?: string, artwork?: string, coverImg?: string, description?: string}} sheet 歌单对象
    * @param {number} page 页码（从 1 开始）
    * @returns {Promise<{isEnd: boolean, musicList: Array, sheetItem: object}>}
@@ -1853,7 +2110,47 @@ module.exports = {
     if (rawId.indexOf("kwlist:") === 0) {
       const pid = rawId.slice(7);
       const pageNo = page && page > 0 ? page : 1;
-      // SSR 只含前 20 首，第 2 页起没有可验证的歌源，直接结束
+      // v0.4.0：bd-api 全量分页优先（每页 80 首，带时长/封面）
+      let bd = null;
+      try {
+        bd = await fetchKwBdPlaylist(pid, pageNo);
+      } catch (e) {
+        bd = null;
+      }
+      if (bd && bd.songs.length) {
+        const info = bd.info || {};
+        const title =
+          he.decode(String(info.name || "")).trim() ||
+          sheet.title ||
+          "酷我歌单";
+        const pic =
+          kwImageUrl(info.pic || "") ||
+          kwImageUrl(sheet.artwork || sheet.coverImg || "");
+        const total = bd.total || bd.songs.length;
+        return {
+          isEnd:
+            total > 0
+              ? pageNo * KW_PL_PAGE_SIZE >= total
+              : bd.songs.length < KW_PL_PAGE_SIZE,
+          musicList: bd.songs,
+          sheetItem: {
+            id: rawId,
+            title,
+            artist:
+              he.decode(String(info.creatorName || "")).trim() ||
+              sheet.artist ||
+              "",
+            artwork: pic,
+            description:
+              he.decode(String(info.description || "")).slice(0, 200) ||
+              sheet.description ||
+              "",
+          },
+          total,
+        };
+      }
+      // bd-api 失败：第一页回落旧 SSR 路径（前 20 首）；
+      // 第 2 页起没有可验证的歌源，直接结束
       if (pageNo > 1) {
         return { isEnd: true, musicList: [] };
       }

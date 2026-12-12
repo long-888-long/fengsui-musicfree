@@ -1,5 +1,5 @@
 /**
- * kg.js — 风誰·酷狗 插件（风誰制作 · 二开专用版 v0.6.4）
+ * kg.js — 风誰·酷狗 插件（风誰制作 · 二开专用版 v0.7.0）
  * ------------------------------------------------------------------
  * 风誰制作，仅供个人使用。
  * 本插件是在 Z·酷狗原版（wenshao 原作，Super Z 反编译）基础上
@@ -104,10 +104,29 @@
  *      中转 URL 先过试听黑名单（中转不回 size 元数据，体积下限/
  *      探针无数据可验）；已验过的整首链接缓存 5 分钟
  *      （键=平台:歌 ID:音质），同歌同音质同时只取一次。
+ * v0.7.0 改动（2026-12-12，大更新，升第二位；官方直连可靠性改造）：
+ *   扒成品（KuGouMusicApi / LX Music）借鉴手法，官方优先、中转/74520 兜底。
+ *   1. 搜歌官方双腿替换已死的 song_search_v2（回 total 0）：签名
+ *      complexsearch（gateway v2/search/song，带封面）与无签名 mobilecdn
+ *      search/song 并行抢，再与中转竞速；结果带 album_id/album_audio_id/
+ *      privilege 供官方播放用。新增专辑搜索（msearch search/album）与
+ *      歌单搜索（mobilecdn search/special），supportedSearchType 补
+ *      album / sheet。
+ *   2. 播放官方腿：匿名注册设备拿 dfid（AES+RSA，纯 JS，懒注册一次
+ *      会话内缓存）→ privilege 预检分流免费/VIP → gateway v5/url 取链。
+ *      纠正旧结论：trackercdn 之前 errcode 20028 是缺 dfid 不是接口死。
+ *      免费歌官方直连整首（时长/体积/HEAD 三重验真，绝不回试听/片段）；
+ *      VIP 干净拒绝落中转/74520。官方腿与中转并行、74520 仍 700ms
+ *      hedge、全局 deadline 8s 不变。
+ *   3. 专辑详情官方优先：mobilecdn album/song，中转 playlist_songs 与
+ *      special/song 兜底。
+ *   歌词/评论/榜单/歌单/歌手逻辑不变。
  *
  */
 
 const axios = require("axios");
+const CryptoJS = require("crypto-js");
+const bigInt = require("big-integer");
 
 // 后端代理基础地址
 const BASE_URL = "http://ws.suol.cc/kg/kg.php";
@@ -411,6 +430,11 @@ function normalizeSong(raw) {
     artwork: toHttps(raw.cover || raw.pic),
     // v0.4.5：中转给的 duration 是毫秒，MusicFree 协议要秒，统一转秒
     duration: Math.floor((raw.duration || 0) / 1000),
+    // v0.7.0：中转若带专辑 id/权益就透传给官方播放腿，没有也不影响
+    // （官方 v5/url 只给 hash 也能取链，实测通过）
+    _albumId: String(raw.album_id || raw.albumId || ""),
+    _albumAudioId: String(raw.album_audio_id || raw.albumAudioId || ""),
+    _privilege: Number(raw.privilege) || 0,
   };
 }
 
@@ -486,33 +510,69 @@ async function fetchKugouSingerAvatar(singerId) {
 // 中转挂了时走官方接口，失败静默换路、全失败返回空、不抛错。
 // 兜底返回的数据格式与主路一致（封面/时长/字段齐全）。
 
-/** 去掉 song_search_v2 返回里的 <em> 高亮标签 */
+/** 去掉官方搜索返回里的 <em> 高亮标签 */
 function stripEm(str) {
   return String(str || "").replace(/<\/?em>/gi, "");
 }
 
 /**
- * 把 song_search_v2 的歌曲归一化（官方搜索兜底用）
- * 字段：FileHash / FileName（带 <em>，形如“歌手 - 歌名”）/ SingerName /
- * AlbumName / AlbumID / Duration（秒，已是秒不用除 1000）/ Image（带 {size} 占位符）
+ * 把 complexsearch 的歌曲归一化（v0.7.0 官方搜歌主腿）
+ * 字段：FileHash / FileName（“歌手 - 歌名”）/ SingerName / AlbumName /
+ * AlbumID / MixSongID（即 album_audio_id）/ Duration（秒）/ Privilege /
+ * Image（带 {size} 占位符）。额外带 _albumId/_albumAudioId/_privilege
+ * 供官方播放腿用（宿主会把歌曲对象原样传回）。
  */
-function normalizeOfficialKugouSong(raw) {
-  let title = stripEm(raw.FileName || "").trim();
+function normalizeComplexKugouSong(raw) {
+  let title = stripEm(raw.SongName || raw.FileName || "").trim();
   let artist = stripEm(raw.SingerName || "");
   const splitMatch = title.match(/^(.+?)\s*-\s*(.+)$/);
-  if (splitMatch) {
+  if (splitMatch && (splitMatch[1].trim() === artist || !artist)) {
     if (!artist) artist = splitMatch[1].trim();
     title = splitMatch[2].trim();
   }
   title = title.replace(/\.(mp3|flac|wav|m4a|aac|ogg|ape)$/i, "");
   return {
-    id: String(raw.FileHash || ""),
+    id: String(raw.FileHash || "").toLowerCase(),
     platform: "风誰·酷狗",
     title: title || "未知歌曲",
     artist: artist || "未知歌手",
     album: stripEm(raw.AlbumName || ""),
-    artwork: toHttps((raw.Image || "").replace("{size}", "240")),
+    artwork: toHttps((raw.Image || raw.AlbumImage || "").replace("{size}", "240")),
     duration: Math.floor(Number(raw.Duration) || 0), // 官方搜索给的已是秒
+    _albumId: String(raw.AlbumID || ""),
+    _albumAudioId: String(raw.MixSongID || raw.Audioid || ""),
+    _privilege: Number(raw.Privilege) || 0,
+  };
+}
+
+/**
+ * 把 mobilecdn 的歌曲归一化（v0.7.0 官方搜歌第二腿 / 专辑歌曲）
+ * 字段：hash / filename（“歌手 - 歌名”）/ singername / album_name /
+ * album_id / album_audio_id / duration（秒）/ privilege；
+ * 封面在 trans_param.union_cover（带 {size} 占位符）。
+ */
+function normalizeMobileCdnKugouSong(raw) {
+  let title = stripEm(raw.songname || raw.filename || "").trim();
+  let artist = stripEm(raw.singername || "");
+  const splitMatch = title.match(/^(.+?)\s*-\s*(.+)$/);
+  if (splitMatch && (splitMatch[1].trim() === artist || !artist)) {
+    if (!artist) artist = splitMatch[1].trim();
+    title = splitMatch[2].trim();
+  }
+  title = title.replace(/\.(mp3|flac|wav|m4a|aac|ogg|ape)$/i, "");
+  const cover =
+    (raw.trans_param && raw.trans_param.union_cover) || raw.imgurl || "";
+  return {
+    id: String(raw.hash || "").toLowerCase(),
+    platform: "风誰·酷狗",
+    title: title || "未知歌曲",
+    artist: artist || "未知歌手",
+    album: stripEm(raw.album_name || ""),
+    artwork: toHttps(String(cover).replace("{size}", "240")),
+    duration: Math.floor(Number(raw.duration) || 0), // 已是秒
+    _albumId: String(raw.album_id || ""),
+    _albumAudioId: String(raw.album_audio_id || ""),
+    _privilege: Number(raw.privilege) || 0,
   };
 }
 
@@ -530,24 +590,19 @@ function normalizeOfficialKugouSpecialSong(raw) {
   }
   title = title.replace(/\.(mp3|flac|wav|m4a|aac|ogg|ape)$/i, "");
   return {
-    id: String(raw.hash || ""),
+    id: String(raw.hash || "").toLowerCase(),
     platform: "风誰·酷狗",
     title: title || "未知歌曲",
     artist: artist || "未知歌手",
     album: raw.album_name || "",
     artwork: "",
     duration: Math.floor(Number(raw.duration) || 0), // 已是秒
+    _albumId: String(raw.album_id || ""),
+    _albumAudioId: String(raw.album_audio_id || ""),
+    _privilege: Number(raw.privilege) || 0,
   };
 }
 
-/**
- * 官方搜歌兜底（v0.4.8 新增）
- * song_search_v2：带封面 Image、时长秒、AlbumID，字段与中转结果一致。
- * 失败返回 null，不抛错。
- * @param {string} keyword 关键字
- * @param {number} page 页码（从 1 开始）
- * @returns {Promise<{isEnd: boolean, data: Array} | null>}
- */
 /**
  * 并行抢答（v0.6.4 提速）：多个搜索候选并行跑，第一个带数据的胜出；
  * 都没数据时取第一个成功（哪怕空）的结果；全失败返回 null。
@@ -672,29 +727,639 @@ function setCachedMediaUrl(key, value) {
   mediaUrlCache.set(key, { value, expiresAt: Date.now() + MEDIA_URL_CACHE_TTL });
 }
 
-async function searchOfficialKugouSong(keyword, page) {
+// ============== 酷狗官方直连（v0.7.0 新增） ==============
+// 手法借鉴成品 KuGouMusicApi / LX Music：概念版身份（appid 3116）+
+// Android MD5 签名（盐 + 排序后 key=value 参数串 + 请求体 + 盐）。
+// 盐与 RSA 公钥模数是酷狗客户端协议常量（与评论盐同类），非账号密钥。
+const KG_LITE_APPID = 3116;
+const KG_LITE_CLIENTVER = 11440;
+const KG_LITE_SALT = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA";
+const KG_LITE_SIGNKEY_SALT = "185672dd44712f60bb1736df5a377e82";
+const KG_LITE_RSA_N =
+  "c40a2d0da76511f3bb1cc2bbd3afbd8bea83b4d6b05b6c13eb8920c53f1af7679b32ba0d0edb843240ef1b836efed3ee240734c14c1399fd6594d16af22f52525d14d72e0155c6dcc8638d4f7bb94f3a0b1f4c29f991972f2a160a25eb0a9e724336be7f69bbd319ffab1c6dd8470b021dc434f3faba89f4a2a01b33bdbdd08b";
+const KG_ANDROID_UA = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi";
+const KG_MOBILE_UA =
+  "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
+
+/** UTF-8 安全的 MD5（签名参数含中文关键词，不能用只认 ASCII 的 md5Ascii） */
+function kgMd5(str) {
+  return CryptoJS.MD5(String(str)).toString(CryptoJS.enc.Hex);
+}
+
+function kgUuid() {
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+  });
+}
+
+// 设备 mid：随机 UUID 的 MD5 转十进制，本地生成，会话内固定
+const KG_MID = bigInt(kgMd5(kgUuid()), 16).toString();
+// 匿名注册拿到的 dfid（会话内缓存，懒注册一次，不逐歌注册防风控）
+let kgDfid = "";
+let kgDfidPromise = null;
+let kgDfidFailAt = 0;
+
+/** Android 签名：MD5(盐 + 排序后 key=value 拼接 + 请求体 + 盐) */
+function kgSignAndroid(params, dataStr) {
+  const paramsString = Object.keys(params)
+    .sort()
+    .map(
+      (k) =>
+        k +
+        "=" +
+        (typeof params[k] === "object"
+          ? JSON.stringify(params[k])
+          : params[k])
+    )
+    .join("");
+  return kgMd5(KG_LITE_SALT + paramsString + (dataStr || "") + KG_LITE_SALT);
+}
+
+/**
+ * 酷狗官方网关请求（gateway.kugou.com + x-router 路由到各服务）
+ * 自动注入 dfid/mid/appid/clientver/clienttime 并签名；
+ * encryptKey 时再加 key = MD5(hash + 盐 + appid + mid + userid)。
+ * 失败返回 null，不抛错。
+ */
+async function kgGatewayRequest(opts) {
   try {
-    const response = await axios.get("https://songsearch.kugou.com/song_search_v2", {
-      params: {
-        keyword,
-        page: page || 1,
-        pagesize: 20,
-        userid: 0,
-        clientver: "",
-        platform: "WebFilter",
-        tag: "em",
-        filter: 2,
-        iscorrection: 1,
-        privilege_filter: 0,
+    const clienttime = Math.floor(Date.now() / 1000);
+    const params = Object.assign(
+      {
+        dfid: kgDfid || "-",
+        mid: KG_MID,
+        uuid: "-",
+        appid: KG_LITE_APPID,
+        clientver: KG_LITE_CLIENTVER,
+        clienttime,
       },
+      opts.params || {}
+    );
+    if (opts.encryptKey) {
+      params.key = kgMd5(
+        String(params.hash || "") +
+          KG_LITE_SIGNKEY_SALT +
+          params.appid +
+          params.mid +
+          "0"
+      );
+    }
+    const dataStr =
+      opts.data === undefined
+        ? ""
+        : typeof opts.data === "object"
+          ? JSON.stringify(opts.data)
+          : String(opts.data);
+    params.signature = kgSignAndroid(params, dataStr);
+    const headers = {
+      "User-Agent": KG_ANDROID_UA,
+      dfid: kgDfid || "-",
+      clienttime,
+      mid: KG_MID,
+      "kg-rc": "1",
+      "kg-thash": "5d816a0",
+      "kg-rec": 1,
+      "kg-rf": "B9EDA08A64250DEFFBCADDEE00F8F25F",
+    };
+    if (opts.router) headers["x-router"] = opts.router;
+    if (opts.method === "POST" && typeof opts.data === "object") {
+      headers["Content-Type"] = "application/json";
+    }
+    const response = await axios({
+      url: opts.url,
+      method: opts.method || "GET",
+      params,
+      data: opts.data,
+      headers,
+      timeout: opts.timeout || 5000,
+      responseType: opts.responseType,
+    });
+    return response;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * 官方搜歌主腿：签名 complexsearch（gateway v2/search/song）
+ * 概念版搜索 clientver 固定 201。失败返回 null，不抛错。
+ */
+async function searchComplexKugouSong(keyword, page) {
+  const pageNo = page || 1;
+  const response = await kgGatewayRequest({
+    url: "https://gateway.kugou.com/v2/search/song",
+    params: {
+      keyword,
+      page: pageNo,
+      pagesize: 20,
+      platform: "AndroidFilter",
+      iscorrection: 1,
+      privilegefilter: 0,
+      area_code: 1,
+      dopicfull: 1,
+      clientver: 201,
+    },
+    router: "complexsearch.kugou.com",
+    timeout: 5000,
+  });
+  const d = response && response.data && response.data.data;
+  if (!d || !Array.isArray(d.lists)) return null;
+  const total = Number(d.total) || 0;
+  const data = d.lists.map(normalizeComplexKugouSong).filter((s) => s.id);
+  return {
+    isEnd: total > 0 ? pageNo * 20 >= total : data.length < 20,
+    data,
+  };
+}
+
+/**
+ * 官方搜歌第二腿：无签名 mobilecdn search/song（封面在 union_cover）
+ * 失败返回 null，不抛错。
+ */
+async function searchMobileCdnKugouSong(keyword, page) {
+  const pageNo = page || 1;
+  try {
+    const response = await axios.get(KG_MOBILE + "/search/song", {
+      params: {
+        format: "json",
+        keyword,
+        page: pageNo,
+        pagesize: 20,
+        showtype: 1,
+        api_ver: 1,
+        area_code: 1,
+        correct: 1,
+        plat: 2,
+        tag: 1,
+        sver: 5,
+        version: 8990,
+      },
+      headers: { "User-Agent": KG_MOBILE_UA },
       timeout: 5000,
     });
-    const lists = (response.data?.data?.lists) || [];
-    const total = Number(response.data?.data?.total || 0);
-    const data = lists.map(normalizeOfficialKugouSong).filter((s) => s.id);
+    const d = response.data && response.data.data;
+    if (!d || !Array.isArray(d.info)) return null;
+    const total = Number(d.total) || 0;
+    const data = d.info.map(normalizeMobileCdnKugouSong).filter((s) => s.id);
     return {
-      isEnd: total > 0 ? (page || 1) * 20 >= total : data.length < 20,
+      isEnd: total > 0 ? pageNo * 20 >= total : data.length < 20,
       data,
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * 官方搜歌（v0.7.0：complexsearch 与 mobilecdn 并行抢，替换已死的
+ * song_search_v2）。函数名保留，云盘封面/歌手兜底等旧调用点不变。
+ * @param {string} keyword 关键字
+ * @param {number} page 页码（从 1 开始）
+ * @returns {Promise<{isEnd: boolean, data: Array} | null>}
+ */
+async function searchOfficialKugouSong(keyword, page) {
+  const won = await raceFirstWithData([
+    searchComplexKugouSong(keyword, page),
+    searchMobileCdnKugouSong(keyword, page),
+  ]);
+  return won && Array.isArray(won.data) && won.data.length ? won : null;
+}
+
+/**
+ * 官方专辑搜索（v0.7.0 新增）：msearch search/album
+ * 失败返回空结果，不抛错。
+ */
+async function searchKugouAlbum(keyword, page) {
+  const pageNo = page || 1;
+  try {
+    const response = await axios.get(
+      "http://msearch.kugou.com/api/v3/search/album",
+      {
+        params: {
+          format: "json",
+          keyword,
+          page: pageNo,
+          pagesize: 20,
+          showtype: 1,
+        },
+        headers: { "User-Agent": KG_MOBILE_UA },
+        timeout: 8000,
+      }
+    );
+    const d = response.data && response.data.data;
+    const list = d && Array.isArray(d.info) ? d.info : [];
+    const total = Number(d && d.total) || 0;
+    const data = list
+      .map((al) => ({
+        id: String(al.albumid || ""),
+        platform: "风誰·酷狗",
+        title: stripEm(al.albumname || "") || "未知专辑",
+        artist: stripEm(al.singername || "") || "未知歌手",
+        artwork: toHttps(String(al.imgurl || "").replace("{size}", "240")),
+        description: al.songcount ? "共 " + al.songcount + " 首" : "",
+        _albumId: String(al.albumid || ""),
+      }))
+      .filter((a) => a.id);
+    return {
+      isEnd: total > 0 ? pageNo * 20 >= total : data.length < 20,
+      data,
+    };
+  } catch (e) {
+    return { isEnd: true, data: [] };
+  }
+}
+
+/**
+ * 官方歌单搜索（v0.7.0 新增）：mobilecdn search/special
+ * 结果 id 为数字 specialid，getMusicSheetInfo 现有路由可直接打开。
+ * 失败返回空结果，不抛错。
+ */
+async function searchKugouSheet(keyword, page) {
+  const pageNo = page || 1;
+  try {
+    const response = await axios.get(KG_MOBILE + "/search/special", {
+      params: {
+        format: "json",
+        keyword,
+        page: pageNo,
+        pagesize: 20,
+        showtype: 1,
+      },
+      headers: { "User-Agent": KG_MOBILE_UA },
+      timeout: 8000,
+    });
+    const d = response.data && response.data.data;
+    const list = d && Array.isArray(d.info) ? d.info : [];
+    const total = Number(d && d.total) || 0;
+    const data = list
+      .map((sp) => ({
+        id: String(sp.specialid || ""),
+        platform: "风誰·酷狗",
+        title: stripEm(sp.specialname || "") || "未命名歌单",
+        artist: stripEm(sp.nickname || sp.singername || ""),
+        artwork: toHttps(String(sp.imgurl || "").replace("{size}", "240")),
+        description:
+          sp.intro || (sp.songcount ? "共 " + sp.songcount + " 首" : ""),
+      }))
+      .filter((s) => s.id);
+    return {
+      isEnd: total > 0 ? pageNo * 20 >= total : data.length < 20,
+      data,
+    };
+  } catch (e) {
+    return { isEnd: true, data: [] };
+  }
+}
+
+// ---- 匿名设备注册（dfid）----
+// 构造设备 profile → 随机 6 位 key 做 AES-128-CBC 加密（key/iv 由
+// MD5(key) 前后半段派生，密文 base64 作请求体）→ {aes,uid,token}
+// 用概念版 RSA 公钥 PKCS#1 v1.5 加密成 p 参数 → POST 注册接口 →
+// 响应同法 AES 解密得 dfid。无需账号/验证码；懒注册一次会话缓存，
+// 失败静默（60 秒内不重试，避免每首歌都注册触发风控）。
+
+/** RSA PKCS#1 v1.5 公钥加密（big-integer 模幂），输出 256 位 hex */
+function kgRsaPkcs1EncryptHex(plain) {
+  const msg = [];
+  const utf8 = unescape(encodeURIComponent(plain));
+  for (let i = 0; i < utf8.length; i++) msg.push(utf8.charCodeAt(i) & 0xff);
+  const k = 128;
+  const psLen = k - msg.length - 3;
+  const block = new Array(k).fill(0);
+  block[1] = 0x02;
+  for (let i = 0; i < psLen; i++) {
+    let b = 0;
+    while (!b) b = (Math.random() * 256) | 0;
+    block[2 + i] = b;
+  }
+  for (let i = 0; i < msg.length; i++) block[3 + psLen + i] = msg[i];
+  const hex = block
+    .map((b) => ("0" + b.toString(16)).slice(-2))
+    .join("");
+  return bigInt(hex, 16)
+    .modPow(65537, bigInt(KG_LITE_RSA_N, 16))
+    .toString(16)
+    .padStart(256, "0");
+}
+
+/** 字节数组 → CryptoJS WordArray */
+function kgWordArrayFromBytes(bytes) {
+  const words = [];
+  for (let i = 0; i < bytes.length; i += 4) {
+    words.push(
+      ((bytes[i] || 0) << 24) |
+        ((bytes[i + 1] || 0) << 16) |
+        ((bytes[i + 2] || 0) << 8) |
+        (bytes[i + 3] || 0)
+    );
+  }
+  return CryptoJS.lib.WordArray.create(words, bytes.length);
+}
+
+/** 注册用 AES 加密：随机 6 位 key，MD5(key) 前 16 作 key、后 16 作 iv */
+function kgRegisterAesEncrypt(obj) {
+  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+  let key = "";
+  for (let i = 0; i < 6; i++) key += chars[(Math.random() * 36) | 0];
+  const digest = kgMd5(key);
+  const encrypted = CryptoJS.AES.encrypt(
+    CryptoJS.enc.Utf8.parse(JSON.stringify(obj)),
+    CryptoJS.enc.Utf8.parse(digest.substring(0, 16)),
+    {
+      iv: CryptoJS.enc.Utf8.parse(digest.substring(16, 32)),
+      mode: CryptoJS.mode.CBC,
+      padding: CryptoJS.pad.Pkcs7,
+    }
+  );
+  return { key, str: CryptoJS.enc.Base64.stringify(encrypted.ciphertext) };
+}
+
+/** 注册响应 AES 解密（密文字节 → JSON 对象），失败返回 null */
+function kgRegisterAesDecrypt(bytes, key) {
+  try {
+    const digest = kgMd5(key);
+    const decrypted = CryptoJS.AES.decrypt(
+      CryptoJS.lib.CipherParams.create({
+        ciphertext: kgWordArrayFromBytes(bytes),
+      }),
+      CryptoJS.enc.Utf8.parse(digest.substring(0, 16)),
+      {
+        iv: CryptoJS.enc.Utf8.parse(digest.substring(16, 32)),
+        mode: CryptoJS.mode.CBC,
+        padding: CryptoJS.pad.Pkcs7,
+      }
+    );
+    const text = decrypted.toString(CryptoJS.enc.Utf8);
+    return text ? JSON.parse(text) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/** 单次注册尝试（version 为 v3/v2），成功返回 dfid，失败返回 "" */
+async function kgRegisterDevOnce(version) {
+  const guid = kgUuid();
+  // 设备画像轻随机：同 IP 短时间同画像重复注册会被服务端回空 data
+  // （2026-12-12 VM 实测），换画像降低撞限流概率
+  const devices = [
+    ["Redmi", "marble", "Xiaomi"],
+    ["Xiaomi", "nuwa", "Xiaomi"],
+    ["OPPO", "PHB110", "OPPO"],
+    ["vivo", "V2241A", "vivo"],
+    ["HONOR", "REA-AN00", "HONOR"],
+    ["realme", "RMX3706", "realme"],
+  ];
+  const dev = devices[(Math.random() * devices.length) | 0];
+  const profile = {
+    availableRamSize: 4000000000 + ((Math.random() * 4000000000) | 0),
+    availableRomSize: 30000000 + ((Math.random() * 60000000) | 0),
+    availableSDSize: 30000000 + ((Math.random() * 60000000) | 0),
+    basebandVer: "",
+    batteryLevel: 55 + ((Math.random() * 45) | 0),
+    batteryStatus: 3,
+    brand: dev[0],
+    buildSerial: "unknown",
+    device: dev[1],
+    imei: guid,
+    imsi: "",
+    manufacturer: dev[2],
+    uuid: guid,
+    accelerometer: false,
+    accelerometerValue: "",
+    gravity: false,
+    gravityValue: "",
+    gyroscope: false,
+    gyroscopeValue: "",
+    light: false,
+    lightValue: "",
+    magnetic: false,
+    magneticValue: "",
+    orientation: false,
+    orientationValue: "",
+    pressure: false,
+    pressureValue: "",
+    step_counter: false,
+    step_counterValue: "",
+    temperature: false,
+    temperatureValue: "",
+  };
+  const aes = kgRegisterAesEncrypt(profile);
+  const p = kgRsaPkcs1EncryptHex(
+    JSON.stringify({ aes: aes.key, uid: 0, token: "" })
+  );
+  const response = await kgGatewayRequest({
+    url:
+      "https://userservice.kugou.com/risk/" + version + "/r_register_dev",
+    method: "POST",
+    params: { part: 1, platid: 1, p },
+    data: aes.str,
+    timeout: 4000,
+    responseType: "arraybuffer",
+  });
+  if (!response || !response.data) return "";
+  let bytes;
+  if (response.data instanceof ArrayBuffer) {
+    bytes = new Uint8Array(response.data);
+  } else if (ArrayBuffer.isView(response.data)) {
+    bytes = new Uint8Array(
+      response.data.buffer,
+      response.data.byteOffset,
+      response.data.byteLength
+    );
+  } else {
+    return "";
+  }
+  const body = kgRegisterAesDecrypt(bytes, aes.key);
+  return body && body.data && body.data.dfid ? String(body.data.dfid) : "";
+}
+
+/**
+ * 确保已有 dfid（懒注册一次，会话缓存；v3 优先、v2 兜底；
+ * 失败 60 秒内不重试）。成功返回 dfid，失败返回 ""，不抛错。
+ */
+async function ensureKgDfid() {
+  if (kgDfid) return kgDfid;
+  if (kgDfidPromise) return kgDfidPromise;
+  if (Date.now() - kgDfidFailAt < 60000) return "";
+  kgDfidPromise = (async () => {
+    let dfid = "";
+    try {
+      dfid = await kgRegisterDevOnce("v3");
+      if (!dfid) dfid = await kgRegisterDevOnce("v2");
+    } catch (e) {
+      dfid = "";
+    }
+    if (dfid) {
+      kgDfid = dfid;
+    } else {
+      kgDfidFailAt = Date.now();
+    }
+    return dfid;
+  })();
+  try {
+    return await kgDfidPromise;
+  } finally {
+    kgDfidPromise = null;
+  }
+}
+
+// ---- 官方播放腿：privilege 预检 + v5/url ----
+// 质量档位：宿主档位 → 酷狗 quality 值与可接受的最低实际码率。
+// 官方腿只在请求档位确实可免费获取时胜出，不降档抢跑中转的高音质。
+const KG_OFFICIAL_QUALITY = {
+  super: { value: "flac", key: "flac", minBitRate: 400000 },
+  high: { value: 320, key: "320", minBitRate: 256000 },
+  standard: { value: 128, key: "128", minBitRate: 96000 },
+  low: { value: 128, key: "128", minBitRate: 96000 },
+};
+
+/**
+ * privilege 预检：判断请求档位是否可免费获取（privilege 0 且 status 1），
+ * 并拿到该档文件大小。resource 里不带 album_audio_id（带了上游会
+ * 省略部分音质条目）。失败返回 null（调用方改走 v5 直试 + 码率门禁）。
+ */
+async function fetchKgPrivilege(song, qualityKey) {
+  const body = {
+    appid: 1005,
+    area_code: 1,
+    behavior: "play",
+    clientver: 20489,
+    need_hash_offset: 1,
+    relate: 1,
+    support_verify: 1,
+    resource: [
+      {
+        type: "audio",
+        page_id: 0,
+        hash: String(song.id || "").toLowerCase(),
+        album_id: Number(song._albumId || 0),
+      },
+    ],
+    qualities: [
+      "128",
+      "320",
+      "flac",
+      "high",
+      "viper_atmos",
+      "viper_tape",
+      "viper_clear",
+      "super",
+      "multitrack",
+    ],
+  };
+  const response = await kgGatewayRequest({
+    url: "https://gateway.kugou.com/v2/get_res_privilege/lite",
+    method: "POST",
+    data: body,
+    router: "media.store.kugou.com",
+    timeout: 3000,
+  });
+  const item =
+    response &&
+    response.data &&
+    Array.isArray(response.data.data) &&
+    response.data.data[0];
+  if (!item || !Array.isArray(item.relate_goods)) return null;
+  const hit = item.relate_goods.find((g) => g.quality === qualityKey);
+  if (!hit) return { obtainable: false, fileSize: 0 };
+  return {
+    obtainable: Number(hit.privilege) === 0 && Number(hit.status) === 1,
+    fileSize: Number(hit.info && hit.info.filesize) || 0,
+  };
+}
+
+/**
+ * 官方播放腿（v0.7.0）：dfid → privilege 预检 → v5/url 取链 → 验真。
+ * 验真三重：服务端 timeLength 与已知时长比对（片段/试听直接拒）、
+ * 实际码率不低于请求档位下限（不降档抢跑）、HEAD 体积与时长比对
+ * （探到长度且明显过小判试听；HEAD 探不到但服务端元数据已验整首
+ * 时放行，CDN 可能拒 HEAD 但能播）。VIP/失败一律返回 null 静默
+ * 落中转/74520，绝不返回试听/片段。
+ * @param {object} song 歌曲对象（id 为 hash）
+ * @param {string} quality 宿主音质档位
+ * @returns {Promise<{url: string, headers: object, quality: string} | null>}
+ */
+async function fetchKgOfficialMedia(song, quality) {
+  try {
+    const tier = KG_OFFICIAL_QUALITY[quality] || KG_OFFICIAL_QUALITY.standard;
+    const dfid = await ensureKgDfid();
+    if (!dfid) return null;
+
+    // 预检：请求档位不可免费获取（VIP/不存在）直接让路，不烧 v5 请求；
+    // 预检本身失败不阻塞，改走 v5 直试，靠码率/时长门禁把关。
+    const priv = await fetchKgPrivilege(song, tier.key);
+    if (priv && !priv.obtainable) return null;
+
+    const response = await kgGatewayRequest({
+      url: "https://gateway.kugou.com/v5/url",
+      params: {
+        album_id: Number(song._albumId || 0),
+        area_code: 1,
+        hash: String(song.id || "").toLowerCase(),
+        ssa_flag: "is_fromtrack",
+        version: 11430,
+        page_id: 967177915,
+        quality: tier.value,
+        album_audio_id: Number(song._albumAudioId || 0),
+        behavior: "play",
+        pid: 411,
+        cmd: 26,
+        pidversion: 3001,
+        IsFreePart: 0,
+        ppage_id: "356753938,823673182,967485191",
+        cdnBackup: 1,
+        module: "",
+        clientver: 11430,
+      },
+      router: "trackercdn.kugou.com",
+      encryptKey: true,
+      timeout: 4000,
+    });
+    const d = (response && response.data) || {};
+    const url =
+      (Array.isArray(d.url) && d.url[0]) ||
+      (Array.isArray(d.backupUrl) && d.backupUrl[0]) ||
+      "";
+    if (Number(d.status) !== 1 || !url || isTrialAudioUrl(url)) return null;
+
+    const duration = Number(song.duration) || 0;
+    const timeLength = Number(d.timeLength) || 0;
+    // 时长门禁：服务端返回时长明显短于整首即片段/试听，拒绝
+    if (duration > 0 && timeLength > 0 && timeLength < duration * 0.5) {
+      return null;
+    }
+    if (duration > 60 && timeLength > 0 && timeLength <= 60) return null;
+    // 码率门禁：实际码率低于请求档位下限说明被降档，让路中转
+    const bitRate = Number(d.bitRate) || 0;
+    if (bitRate > 0 && bitRate < tier.minBitRate) return null;
+
+    // HEAD 体积门禁：探到长度时按 128k 期望体积的 0.5 倍判试听
+    try {
+      const head = await axios.head(url, { timeout: 3000, maxRedirects: 5 });
+      const len =
+        Number(head && head.headers && head.headers["content-length"]) || 0;
+      if (len > 0 && duration > 0 && len < duration * 16 * 1024 * 0.5) {
+        return null;
+      }
+      if (len > 0 && duration <= 0 && len < 500 * 1024) return null;
+    } catch (e) {
+      // HEAD 探不到不单独判死：服务端 timeLength/fileSize 已验整首
+    }
+
+    const actualQuality =
+      bitRate >= 400000
+        ? "super"
+        : bitRate >= 256000
+          ? "high"
+          : quality === "low"
+            ? "low"
+            : "standard";
+    return {
+      url,
+      headers: { "User-Agent": UA, Referer: "http://www.kugou.com/" },
+      quality: actualQuality,
     };
   } catch (e) {
     return null;
@@ -802,9 +1467,49 @@ async function fetchKugouSpecialSongs(listid, page, pagesize) {
 }
 
 /**
+ * 官方专辑歌曲（v0.7.0 新增）
+ * mobilecdn album/song：albumid 即专辑 id，字段与 mobilecdn 搜歌一致
+ * （hash/filename/duration 秒/privilege，封面在 union_cover）。
+ * 失败返回 null，不抛错。
+ * @param {string} albumId 专辑 id（数字）
+ * @param {number} page 页码（从 1 开始）
+ * @param {number} pagesize 每页条数
+ * @returns {Promise<{isEnd: boolean, data: Array} | null>}
+ */
+async function fetchKugouAlbumSongs(albumId, page, pagesize) {
+  if (!/^\d+$/.test(String(albumId || ""))) return null;
+  try {
+    const response = await axios.get(KG_MOBILE + "/album/song", {
+      params: {
+        format: "json",
+        albumid: albumId,
+        page: page || 1,
+        pagesize: pagesize || 50,
+      },
+      headers: { "User-Agent": KG_MOBILE_UA },
+      timeout: 8000,
+    });
+    const d = (response.data && response.data.data) || {};
+    const list = Array.isArray(d.info) ? d.info : [];
+    const total = Number(d.total) || 0;
+    const data = list.map(normalizeMobileCdnKugouSong).filter((s) => s.id);
+    if (!data.length) return null;
+    return {
+      isEnd:
+        total > 0
+          ? (page || 1) * (pagesize || 50) >= total
+          : data.length < (pagesize || 50),
+      data,
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
  * 云盘封面解析（v0.4.9 新增）
  * 云盘是用户上传文件，中转不给封面（cover 全空）。取列表前 3 首歌名+歌手
- * 走官方 song_search_v2 搜同首歌，用搜到那版的封面当云盘封面；搜不到留空，不阻塞。
+ * 走官方搜歌搜同首歌，用搜到那版的封面当云盘封面；搜不到留空，不阻塞。
  * @param {Array} songs user_cloud 原始歌曲数组
  * @returns {Promise<string>} 封面 URL（https），失败返回 ""
  */
@@ -1161,13 +1866,13 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.6.4",
+  version: "0.7.0",
   author: "风誰",
   description:
-    "风誰制作 · 酷狗概念版二开专用版：搜索/多音质播放/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",
+    "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",
   cacheControl: "no-cache",
   primaryKey: ["id"],
-  supportedSearchType: ["music", "artist"],
+  supportedSearchType: ["music", "album", "artist", "sheet"],
   hints: {
     importMusicSheet: [
       "支持酷狗歌单分享链接或纯数字歌单 id，例如 https://www.kugou.com/yy/special/single/123456.html",
@@ -1232,11 +1937,18 @@ module.exports = {
     }
     // v0.4.7：只支持 music / artist；其他类型（album/sheet）返回空，
     // 不当成搜歌（之前会把歌曲结果当专辑/歌单返回）。
+    // v0.7.0：专辑 / 歌单搜索走官方接口（中转只会搜歌）
+    if (searchType === "album") {
+      return searchKugouAlbum(keyword, page || 1);
+    }
+    if (searchType === "sheet") {
+      return searchKugouSheet(keyword, page || 1);
+    }
     if (searchType && searchType !== "music") {
       return { isEnd: true, data: [] };
     }
-    // 主路：中转搜索；失败走官方 song_search_v2 兜底（带封面、字段一致）
-    // v0.6.4：中转与官方并行抢，谁先带数据用谁；官方超时 8s→5s，中转 10s 不变
+    // v0.7.0：官方双腿（complexsearch + mobilecdn）与中转并行抢，谁先带数据用谁；
+    // 官方结果带专辑 id/权益，播放可走官方腿
     const relayP = (async () => {
       try {
         const response = await axios.get(API, {
@@ -1261,13 +1973,11 @@ module.exports = {
 
   /**
    * 获取播放地址
-   * v0.4.8：主路中转（指定音质）→ 重试中转一次 → 降音质 128k → 换 https 中转；
-   * 全失败才报干净错误。官方播放接口（getdata/getSongInfo/tracker）实测均不可用，
-   * 无官方兜底；中转本身 http/https 双通道 + 音质降级即为兜底。
-   * v0.5.2：中转只调 1 次，不重试、不等。v0.6.4：竞速 + 缓存（T1/T4）——
-   * 中转立即开火，74520 设 700ms hedge，第一条带有效 URL 的胜出，
-   * 全局 deadline 8s；已验过的整首链接缓存 5 分钟，同歌同音质同时只取一次。
-   * 中转 URL 先过试听黑名单（T2）；中转对 VIP 是直接 404 而不是给试听。
+   * v0.7.0：三腿竞速——官方直连（dfid + privilege 预检 + v5/url，免费歌
+   * 整首、VIP 干净让路）与中转 1 次同时开火，74520 设 700ms hedge，
+   * 第一条带有效 URL 的胜出，全局 deadline 8s；已验过的整首链接缓存
+   * 5 分钟，同歌同音质同时只取一次。中转 URL 先过试听黑名单（T2）；
+   * 中转对 VIP 是直接 404 而不是给试听。全失败抛错，宿主降档重试。
    * @param {{id: string}} song    歌曲对象（id 实为酷狗 hash）
    * @param {string}       quality 音质档位
    */
@@ -1287,6 +1997,10 @@ module.exports = {
       // v0.6.4：发中转的同时启动 74520 登录（已登录复用会话），
       // hedge 到时解析不用再等登录；无账号时直接返回 false，不发请求、不阻塞。
       dl74520Login().catch(() => {});
+
+      // v0.7.0 腿 0：官方直连（dfid + privilege 预检 + v5/url + 验真），
+      // 免费歌整首胜出；VIP/失败静默返回 null 落中转/74520，绝不回试听
+      const officialLeg = fetchKgOfficialMedia(song, quality);
 
       // T1 腿 A：中转 1 次（v0.5.2，不重试、不等），URL 过试听黑名单才算胜出
       const relayLeg = (async () => {
@@ -1325,7 +2039,8 @@ module.exports = {
       });
 
       // T1：第一条带有效 URL 的胜出；全局 deadline 8s
-      const winner = await raceMediaLegs([relayLeg, dlLeg], 8000);
+      // v0.7.0：官方腿加入竞速，deadline 不变，官方腿不能拖住播放
+      const winner = await raceMediaLegs([officialLeg, relayLeg, dlLeg], 8000);
       if (hedgeTimer) clearTimeout(hedgeTimer);
       if (winner && winner.url) {
         setCachedMediaUrl(cacheKey, winner);
@@ -2060,7 +2775,7 @@ module.exports = {
     } catch (e) {
       // 官方失败，落到搜歌过滤兜底
     }
-    // 兜底：官方搜歌（song_search_v2）按歌手名过滤，只取该歌手的歌
+    // 兜底：官方搜歌按歌手名过滤，只取该歌手的歌
     if (name) {
       const fb = await searchOfficialKugouSong(name, pageNo);
       if (fb && fb.data.length) {
@@ -2161,14 +2876,30 @@ module.exports = {
   },
 
   /**
-   * 获取专辑详情：直接复用 playlist_songs 接口
-   * （酷狗概念版里专辑 ≈ 特殊歌单）
-   * v0.4.8：中转失败时走官方 special/song 兜底（albumId 即 specialid）。
-   * @param {{id?: string, albumId?: string, title?: string, artist?: string, artwork?: string}} album
+   * 获取专辑详情（v0.7.0：官方 album/song 优先）
+   * 官方拿不到时落中转 playlist_songs，再落官方 special/song 兜底。
+   * @param {{id?: string, albumId?: string, _albumId?: string, title?: string, artist?: string, artwork?: string}} album
    * @param {number} page 页码
    */
   async getAlbumInfo(album, page) {
-    const albumId = album.id || album.albumId || "";
+    const albumId = album.id || album.albumId || album._albumId || "";
+    const albumItem = {
+      id: String(albumId),
+      platform: "风誰·酷狗",
+      title: album.title || "酷狗专辑",
+      artist: album.artist || "",
+      artwork: album.artwork || "",
+    };
+    // 主路：官方 album/song
+    const official = await fetchKugouAlbumSongs(albumId, page || 1, 50);
+    if (official && official.data.length) {
+      return {
+        isEnd: official.isEnd,
+        albumItem,
+        musicList: official.data,
+      };
+    }
+    // 兜底一：中转 playlist_songs（概念版里专辑 ≈ 特殊歌单）
     const body = await callKgProxy(
       {
         action: "playlist_songs",
@@ -2182,32 +2913,21 @@ module.exports = {
       body &&
       body.code === 0 &&
       body.data &&
-      Array.isArray(body.data.songs)
+      Array.isArray(body.data.songs) &&
+      body.data.songs.length
     ) {
       return {
         isEnd: true,
-        albumItem: {
-          id: String(albumId),
-          platform: "风誰·酷狗",
-          title: album.title || "酷狗歌单",
-          artist: album.artist || "",
-          artwork: album.artwork || "",
-        },
+        albumItem,
         musicList: body.data.songs.map(normalizeSong),
       };
     }
-    // 兜底：官方 special/song
+    // 兜底二：官方 special/song
     const fb = await fetchKugouSpecialSongs(albumId, page || 1, 50);
     if (fb && fb.data.length) {
       return {
         isEnd: fb.isEnd,
-        albumItem: {
-          id: String(albumId),
-          platform: "风誰·酷狗",
-          title: album.title || "酷狗歌单",
-          artist: album.artist || "",
-          artwork: album.artwork || "",
-        },
+        albumItem,
         musicList: fb.data,
       };
     }

@@ -1,5 +1,5 @@
 /**
- * wy.js — 风誰·网易云 插件（风誰制作 · 二开专用版 v0.2.4）
+ * wy.js — 风誰·网易云 插件（风誰制作 · 二开专用版 v0.3.0）
  * ------------------------------------------------------------------
  * 风誰制作，仅供个人使用。
  * 本插件是在 Z·网易云原版（wenshao 原作，Super Z 反编译）基础上
@@ -138,6 +138,20 @@
  *      只在 high/super 时做；已验过的整首链接缓存 5 分钟
  *      （键=平台:歌 ID:音质），同歌同音质同时只取一次。
  *      isFullAudioUrl 由 verifyRelayAudioUrl 替代（信号1/2 保留）。
+ * v0.3.0 改动（2026-12-12，大更新，升第二位；可靠性方案第一梯队）：
+ *   1. 歌词改官方优先：/api/song/lyric（lv=1&kv=1&tv=-1，lrc+tlyric），
+ *      官方无歌词/失败时中转 lyric 静默兜底，翻译形状不变。
+ *   2. 歌单/榜单详情改官方优先：/api/playlist/detail；官方只给前
+ *      200 首，大歌单（trackCount 超出已返回数）或翻页时走中转
+ *      playlist/track/all 补全，中转失败仍用官方结果，不截断装完整。
+ *   3. 歌手信息/热门歌曲/专辑维持官方直连（/api/v1/artist、
+ *      /api/artist/top/song、/api/artist/albums），中转仅作静默兜底。
+ *   4. 新增 getAlbumInfo：官方 /api/album/{id} 一次给专辑信息与曲目。
+ *   5. 新增推荐歌单：getRecommendSheetTags（置顶“推荐歌单”）+
+ *      getRecommendSheetsByTag（官方 /api/personalized/playlist）。
+ *   6. 搜歌竞速加第二条官方腿 POST /api/cloudsearch/pc，与原官方
+ *      搜索、中转 cloudsearch 三路竞速，谁先带数据用谁。
+ *   播放链（中转+74520 竞速、试听验真）一字未动。
  *
  */
 
@@ -249,7 +263,8 @@ function formatAlbum(al) {
  * @returns {object}
  */
 function formatSheet(pl) {
-  const cover = (pl.coverImgUrl || "").replace("http://", "https://");
+  // 搜索歌单给 coverImgUrl，推荐歌单（personalized）给 picUrl，两边都认
+  const cover = (pl.coverImgUrl || pl.picUrl || "").replace("http://", "https://");
   return {
     id: String(pl.id),
     platform: "风誰·网易云",
@@ -257,7 +272,10 @@ function formatSheet(pl) {
     artist: (pl.creator && pl.creator.nickname) || "",
     artwork: cover,
     coverImg: cover,
-    description: (pl.trackCount ? pl.trackCount + " 首" : "") || "",
+    description:
+      (pl.trackCount ? pl.trackCount + " 首" : "") ||
+      pl.copywriter ||
+      "",
     _uid: String(pl.id),
   };
 }
@@ -700,9 +718,9 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.2.5",
+  version: "0.3.0",
   author: "风誰",
-  description: "风誰制作 · 网易云音乐二开专用版（原版中转 + 评论补全，仅供个人使用）",
+  description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
   supportedSearchType: ["music", "artist", "album", "sheet"],
   cacheControl: "no-cache",
@@ -865,6 +883,38 @@ module.exports = {
       } catch (e) {}
       return null;
     })();
+    // v0.3.0：第二条官方腿 POST /api/cloudsearch/pc（ar/al/dt 字段，
+    // formatSong 直接认，封面 al.picUrl 齐全）；与原官方搜索、中转
+    // 三路竞速，失败/空返回静默让位，不增加用户等待上限。
+    const officialPcP = (async () => {
+      try {
+        const body =
+          "s=" + encodeURIComponent(keyword) +
+          "&type=1&offset=" + offset + "&limit=" + limit;
+        const response = await axios.post(
+          NETEASE_API + "/api/cloudsearch/pc",
+          body,
+          {
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded",
+              Referer: "https://music.163.com/",
+            },
+            timeout: 5000,
+          }
+        );
+        const result = (response.data && response.data.result) || {};
+        const songs = result.songs || [];
+        if (!songs.length) return null;
+        const totalCount = result.songCount || 0;
+        const formatted = songs.map(formatSong);
+        await fillArtworkFromDetail(formatted);
+        return {
+          isEnd: pageNo * limit >= totalCount,
+          data: rankOriginalsFirst(formatted, keyword),
+        };
+      } catch (e) {}
+      return null;
+    })();
     const relayP = (async () => {
       try {
         const response = await axios.get(SERVER + "cloudsearch", {
@@ -885,7 +935,7 @@ module.exports = {
         return null;
       }
     })();
-    const won = await raceFirstWithData([officialP, relayP]);
+    const won = await raceFirstWithData([officialP, officialPcP, relayP]);
     return won || { isEnd: true, data: [] };
   },
 
@@ -990,31 +1040,36 @@ module.exports = {
 
   /**
    * 获取 LRC 歌词
-   * v0.0.15：主路中转 lyric，失败时走官方 api/song/lyric 兜底（lrc + tlyric
-   * 都有）；全失败返回 {rawLrc:""}，不抛错（用户无感）。
+   * v0.3.0：改官方优先——/api/song/lyric（lv=1&kv=1&tv=-1，不登录
+   * 也能拉，lrc + tlyric 都有）；官方无歌词/失败时中转 lyric 静默
+   * 兜底；全失败返回 {rawLrc:""}，不抛错（用户无感）。
    * @param {{_songId?: string, id: string}} song
    */
   async getLyric(song) {
     const songId = song._songId || song.id;
-    // 主路：中转 lyric
+    // 主路：官方 api/song/lyric
+    try {
+      const response = await axios.get(NETEASE_API + "/api/song/lyric", {
+        params: { id: songId, lv: 1, kv: 1, tv: -1 },
+        timeout: 8000,
+      });
+      if (response.data && response.data.code === 200) {
+        const rawLrc = response.data.lrc?.lyric || "";
+        if (rawLrc) {
+          return {
+            rawLrc,
+            translation: response.data.tlyric?.lyric || "",
+          };
+        }
+        // 官方回 200 但无歌词（纯音乐/未收录），再试中转
+      }
+    } catch (e) {
+      // 官方失败，落到中转兜底
+    }
+    // 兜底：中转 lyric
     try {
       const response = await axios.get(SERVER + "lyric", {
         params: { id: songId },
-        timeout: 10000,
-      });
-      if (response.data && response.data.code === 200) {
-        return {
-          rawLrc: response.data.lrc?.lyric || "",
-          translation: response.data.tlyric?.lyric || "",
-        };
-      }
-    } catch (e) {
-      // 中转失败，落到官方兜底
-    }
-    // 兜底：官方 api/song/lyric（不登录也能拉，lrc + tlyric 都有）
-    try {
-      const response = await axios.get(NETEASE_API + "/api/song/lyric", {
-        params: { id: songId, lv: -1, kv: -1, tv: -1 },
         timeout: 8000,
       });
       if (response.data && response.data.code === 200) {
@@ -1287,10 +1342,11 @@ module.exports = {
 
   /**
    * 获取歌单详情
-   *   - 每页 500 条（一次性拉很多，减少翻页开销）
-   *   - 仅第一页时附加拉取歌单元信息（标题 / 创建者 / 封面 / 描述）
-   * v0.0.15：主路中转 playlist/track/all，失败时走官方 api/playlist/detail
-   * 兜底（result.tracks，前 200 首，首翻页 isEnd=true）；后端失败返回空，不抛错。
+   * v0.3.0：改官方优先——/api/playlist/detail 一次给元信息 + 前 200
+   * 首曲目；官方曲目不全（trackCount 超出已返回数）或翻页（page>1）
+   * 时走中转 playlist/track/all 补全（每页 500 条），中转失败仍用
+   * 官方结果；榜单详情复用本方法，同样官方优先。后端全失败返回空，
+   * 不抛错（用户无感）。
    * @param {{_uid?: string, id?: string, _topId?: string, title?: string, artist?: string, artwork?: string}} sheet
    * @param {number} page 页码
    */
@@ -1299,9 +1355,9 @@ module.exports = {
     if (!sheetId) {
       return { isEnd: true, musicList: [] };
     }
-
+    const pageNo = page && page > 0 ? page : 1;
     const limit = 500;
-    const offset = (page - 1) * limit;
+    const offset = (pageNo - 1) * limit;
     const mapTrack = (s) => ({
       id: String(s.id),
       platform: "风誰·网易云",
@@ -1314,8 +1370,42 @@ module.exports = {
       duration: Math.floor((s.dt || s.duration || 0) / 1000),
       _songId: String(s.id),
     });
+    const sheetItemOf = (detail) => ({
+      id: String(sheetId),
+      platform: "风誰·网易云",
+      title: detail.name || sheet.title,
+      artist: detail.creator?.nickname || sheet.artist,
+      artwork: (detail.coverImgUrl || sheet.artwork || "").replace("http://", "https://"),
+      coverImg: (detail.coverImgUrl || sheet.artwork || "").replace("http://", "https://"),
+      description: detail.description || "",
+    });
 
-    // 主路：中转 playlist/track/all
+    // 主路：官方 api/playlist/detail（元信息 + 前 200 首）
+    let official = null;
+    if (pageNo === 1) {
+      try {
+        const response = await axios.get(NETEASE_API + "/api/playlist/detail", {
+          params: { id: sheetId },
+          timeout: 8000,
+        });
+        const detail = response.data?.result;
+        if (detail && Array.isArray(detail.tracks) && detail.tracks.length) {
+          const total = Number(detail.trackCount) || detail.tracks.length;
+          official = {
+            isEnd: total <= detail.tracks.length,
+            musicList: detail.tracks.map(mapTrack),
+            sheetItem: sheetItemOf(detail),
+          };
+          // 官方已给全（榜单/中小歌单），直接返回，不再碰中转
+          if (official.isEnd) return official;
+          // 大歌单官方只给前 200 首：落到中转补全，失败再用官方
+        }
+      } catch (e) {
+        // 官方失败，落到中转兜底
+      }
+    }
+
+    // 兜底/补全：中转 playlist/track/all 分页拉取
     try {
       const response = await axios.get(SERVER + "playlist/track/all", {
         params: { id: sheetId, limit, offset },
@@ -1323,64 +1413,35 @@ module.exports = {
       });
       if (response.data && response.data.code === 200) {
         const songs = response.data.songs || [];
-        const result = {
-          isEnd: songs.length < limit,
-          musicList: songs.map(mapTrack),
-        };
-        // 第一页时顺便拉歌单元信息
-        if (page === 1) {
-          try {
-            const detailResp = await axios.get(SERVER + "playlist/detail", {
-              params: { id: sheetId },
-              timeout: 8000,
-            });
-            const detail = detailResp.data?.playlist;
-            if (detail) {
-              result.sheetItem = {
-                title: detail.name || sheet.title,
-                artist: detail.creator?.nickname || sheet.artist,
-                // v0.0.17：封面统一转 https（与兜底路一致）
-                artwork: (detail.coverImgUrl || sheet.artwork || "").replace(
-                  "http://",
-                  "https://"
-                ),
-                description: detail.description || "",
-              };
+        if (songs.length) {
+          const result = {
+            isEnd: songs.length < limit,
+            musicList: songs.map(mapTrack),
+          };
+          if (pageNo === 1) {
+            // 元信息优先用官方已拿到的，没有再问中转 playlist/detail
+            if (official && official.sheetItem) {
+              result.sheetItem = official.sheetItem;
+            } else {
+              try {
+                const detailResp = await axios.get(SERVER + "playlist/detail", {
+                  params: { id: sheetId },
+                  timeout: 8000,
+                });
+                const detail = detailResp.data?.playlist;
+                if (detail) result.sheetItem = sheetItemOf(detail);
+              } catch (e) {
+                // 元信息失败不影响主流程
+              }
             }
-          } catch (e) {
-            // 元信息失败不影响主流程
           }
+          return result;
         }
-        return result;
       }
     } catch (e) {
-      // 中转失败，落到官方兜底
+      // 中转失败，落到官方结果
     }
-
-    // 兜底：官方 api/playlist/detail（result.tracks，前 200 首；只给首翻页）
-    if (page === 1) {
-      try {
-        const response = await axios.get(NETEASE_API + "/api/playlist/detail", {
-          params: { id: sheetId },
-          timeout: 8000,
-        });
-        const detail = response.data?.result;
-        if (detail && Array.isArray(detail.tracks)) {
-          return {
-            isEnd: true,
-            musicList: detail.tracks.map(mapTrack),
-            sheetItem: {
-              title: detail.name || sheet.title,
-              artist: detail.creator?.nickname || sheet.artist,
-              artwork: (detail.coverImgUrl || sheet.artwork || "").replace("http://", "https://"),
-              description: detail.description || "",
-            },
-          };
-        }
-      } catch (e) {
-        // 兜底也失败，返回空
-      }
-    }
+    if (official) return official;
     return { isEnd: true, musicList: [] };
   },
 
@@ -1483,6 +1544,112 @@ module.exports = {
       }
     }
     return res;
+  },
+
+  /**
+   * 获取专辑详情（v0.3.0 新增，原版没有）
+   * 官方 /api/album/{id} 一次给专辑信息 + 全部曲目（artists/album/
+   * duration 字段，formatSong 直接认）；曲目缺封面时用专辑封面补。
+   * 失败返回空，不抛错（用户无感）。
+   * @param {{id?: string, _albumId?: string, title?: string, artist?: string, artwork?: string}} album
+   */
+  async getAlbumInfo(album) {
+    const albumId = (album && (album._albumId || album.id)) || "";
+    if (!albumId) {
+      return { isEnd: true, albumItem: {}, musicList: [] };
+    }
+    // 两条官方腿：/api/album/{id}（曲目在 album.songs）与
+    // /api/v1/album/{id}（曲目在顶层 songs）；前者偶发 code -462
+    // 风控拦截时换后者，仍失败返回空。
+    for (const path of ["/api/album/", "/api/v1/album/"]) {
+    try {
+      const response = await axios.get(NETEASE_API + path + albumId, {
+        timeout: 8000,
+      });
+      const detail = response.data?.album;
+      if (response.data?.code === 200 && detail) {
+        const cover = (detail.picUrl || album.artwork || "").replace("http://", "https://");
+        const artistName =
+          (detail.artist && detail.artist.name) ||
+          (Array.isArray(detail.artists)
+            ? detail.artists.map((a) => a.name).filter(Boolean).join("/")
+            : "") ||
+          album.artist ||
+          "";
+        const rawSongs =
+          detail.songs && detail.songs.length
+            ? detail.songs
+            : response.data.songs || [];
+        if (!rawSongs.length) continue; // 本腿无曲目，换下一条官方腿
+        const songs = rawSongs.map((s) => {
+          const song = formatSong(s);
+          if (!song.artwork) song.artwork = cover;
+          if (!song.album) song.album = detail.name || album.title || "";
+          return song;
+        });
+        return {
+          isEnd: true,
+          coverImg: cover,
+          albumItem: {
+            id: String(detail.id || albumId),
+            platform: "风誰·网易云",
+            title: detail.name || album.title || "未知专辑",
+            artist: artistName,
+            artwork: cover,
+            coverImg: cover,
+            description: detail.description || (songs.length ? "共 " + songs.length + " 首" : ""),
+            _albumId: String(detail.id || albumId),
+          },
+          musicList: songs,
+        };
+      }
+    } catch (e) {
+      // 本腿失败，换下一条官方腿
+    }
+    }
+    return { isEnd: true, albumItem: {}, musicList: [] };
+  },
+
+  /**
+   * 推荐歌单标签（v0.3.0 新增）
+   * 官方没有干净的匿名标签接口，只给一个置顶“推荐歌单”，对应
+   * /api/personalized/playlist 真实数据，不编造分类。
+   */
+  async getRecommendSheetTags() {
+    return {
+      pinned: [{ id: "personalized", title: "推荐歌单" }],
+      data: [],
+    };
+  },
+
+  /**
+   * 按标签拉推荐歌单（v0.3.0 新增）
+   * 官方 /api/personalized/playlist?limit=30 一次给推荐歌单
+   * （id/name/picUrl/trackCount），无分页参数，首翻页 isEnd=true。
+   * 失败返回空，不抛错（用户无感）。
+   * @param {{id?: string}} tag 标签对象（仅 personalized）
+   * @param {number} page 页码（从 1 开始）
+   */
+  async getRecommendSheetsByTag(tag, page) {
+    if (page && page > 1) {
+      return { isEnd: true, data: [] };
+    }
+    try {
+      const response = await axios.get(
+        NETEASE_API + "/api/personalized/playlist",
+        { params: { limit: 30 }, timeout: 8000 }
+      );
+      if (response.data && response.data.code === 200) {
+        const list = response.data.result || [];
+        return {
+          isEnd: true,
+          data: list.map(formatSheet).filter((x) => x.id),
+        };
+      }
+    } catch (e) {
+      // 官方失败，返回空，不抛错
+    }
+    return { isEnd: true, data: [] };
   },
 
   /**
