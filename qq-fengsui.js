@@ -2097,7 +2097,7 @@ const QQ_SHEET_TAG_FALLBACK = {
 // QQ 付费歌《最伟大的作品》320mp3 可解析；网易云 VIP 歌 exhigh（320k）
 // 可解析；酷狗 VIP 歌四档全 404（非 VIP 可解析）。for_play=true 播放
 // 解析不扣当日下载额度（100/天）。解析只靠登录会话 Cookie，
-// 不需要 X-Client-Token。账号密码填在插件设置的 userVariables 里；
+// 现需带首页发的 X-Client-Token（2026-12-13 起）。账号密码填在插件设置的 userVariables 里；
 // 不填则本层静默跳过，不影响原有播放链。登录会话由宿主 App 的网络层
 // 自动带 Cookie，插件只需调登录接口。
 const DL74520_BASE = "https://dl.74520.xyz";
@@ -2116,6 +2116,39 @@ const DL74520_QUALITY = {
 };
 let dl74520LoggedIn = false;
 let dl74520LoginPromise = null;
+// 74520 新增访问凭证（2026-12-13 实测）：首页 meta 里发 x-client-token，
+// 登录/解析请求必须带 X-Client-Token 头，不带回 403「访问凭证无效」。
+// 令牌短时有效：缓存复用，遇 403 强制刷新一次再重试。
+let dl74520Token = "";
+let dl74520TokenPromise = null;
+
+async function fetchDl74520Token(force) {
+  if (dl74520Token && !force) return dl74520Token;
+  if (dl74520TokenPromise && !force) return dl74520TokenPromise;
+  dl74520TokenPromise = (async () => {
+    try {
+      const res = await axios.get(DL74520_BASE + "/", {
+        timeout: 3000,
+        headers: { "User-Agent": DL74520_UA },
+        responseType: "text",
+      });
+      const html = typeof res.data === "string" ? res.data : "";
+      const m = html.match(/name="x-client-token"\s+content="([^"]+)"/);
+      if (m && m[1]) dl74520Token = m[1];
+    } catch (e) {}
+    return dl74520Token;
+  })();
+  const t = await dl74520TokenPromise;
+  dl74520TokenPromise = null;
+  return t;
+}
+
+async function dl74520Headers(forceToken) {
+  const token = await fetchDl74520Token(forceToken);
+  const headers = { "User-Agent": DL74520_UA, Referer: DL74520_BASE + "/" };
+  if (token) headers["X-Client-Token"] = token;
+  return headers;
+}
 
 function getDl74520Creds() {
   try {
@@ -2135,17 +2168,27 @@ async function dl74520Login() {
   dl74520LoginPromise = (async () => {
     const creds = getDl74520Creds();
     if (!creds) return false;
-    try {
-      const res = await axios.post(
-        DL74520_LOGIN,
-        { account: creds.account, password: creds.password },
-        { timeout: 3000, headers: { "User-Agent": DL74520_UA, Referer: DL74520_BASE + "/" } }
-      );
-      if (res && res.status === 200) {
-        dl74520LoggedIn = true;
-        return true;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await axios.post(
+          DL74520_LOGIN,
+          { account: creds.account, password: creds.password },
+          { timeout: 3000, headers: await dl74520Headers(attempt > 0) }
+        );
+        if (res && res.status === 200) {
+          dl74520LoggedIn = true;
+          return true;
+        }
+        return false;
+      } catch (e) {
+        // 403 = 访问令牌过期，刷新令牌重试一次；其余失败直接认输
+        if (e && e.response && e.response.status === 403 && attempt === 0) {
+          dl74520Token = "";
+          continue;
+        }
+        return false;
       }
-    } catch (e) {}
+    }
     return false;
   })();
   const ok = await dl74520LoginPromise;
@@ -2162,9 +2205,11 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
   if (!getDl74520Creds()) return null;
   const map = DL74520_QUALITY[platform] || DL74520_QUALITY.qqmusic;
   const keys = map[quality] || map.standard;
+  let tokenRetried = false;
   try {
     if (!(await dl74520Login())) return null;
-    for (const q of keys) {
+    for (let i = 0; i < keys.length; i++) {
+      const q = keys[i];
       try {
         const body = {
           platform,
@@ -2176,14 +2221,25 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
           for_play: true,
         };
         if (extra && extra.mediaMid) body.media_mid = extra.mediaMid;
-        const res = await axios.post(DL74520_RESOLVE, body, { timeout: 3000, headers: { "User-Agent": DL74520_UA, Referer: DL74520_BASE + "/" } });
+        const res = await axios.post(DL74520_RESOLVE, body, { timeout: 3000, headers: await dl74520Headers(false) });
         const d = res && res.data;
         const inner = (d && d.data) || {};
         const url = inner.url || inner.audio_url || d.url || d.audio_url || "";
         if (url) return { url, headers: {} };
       } catch (e) {
+        const status = e && e.response && e.response.status;
+        // 403 访问令牌过期：刷新令牌并重登，重试当前档一次
+        if (status === 403 && !tokenRetried) {
+          tokenRetried = true;
+          dl74520Token = "";
+          dl74520LoggedIn = false;
+          if (await dl74520Login()) {
+            i--;
+            continue;
+          }
+        }
         // 档位 404 换下一档；401 会话过期则重登一次再试下一档
-        if (e && e.response && e.response.status === 401) {
+        if (status === 401) {
           dl74520LoggedIn = false;
           if (await dl74520Login()) continue;
         }
@@ -2196,7 +2252,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.8.0",
+  version: "0.8.1",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
