@@ -676,8 +676,14 @@ async function callSingerApi(path, params, timeout) {
         if (list.length > 0 || data.singer_brief || data.total_song || data.total_album) {
           return body;
         }
+      } else if (body && body.result === 400) {
+        return body;
       }
     } catch (e) {
+      if (httpStatusOf(e) === 429) {
+        coolLeg("relay");
+        return { result: 100, data: {} };
+      }
       last = null;
     }
     if (attempt < 2) {
@@ -1248,6 +1254,7 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality) {
       headers: { Referer: "https://y.qq.com/", "User-Agent": UA },
     };
   } catch (e) {
+    if (httpStatusOf(e) === 429) coolLeg("vkey");
     return null;
   }
 }
@@ -1267,6 +1274,7 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality) {
  * @returns {Promise<object>} 响应体
  */
 async function callApiRetry(path, params, timeout, hasData) {
+  if (legCooling("relay")) return { result: 100, data: {} };
   let last = null;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
@@ -1275,9 +1283,19 @@ async function callApiRetry(path, params, timeout, hasData) {
       if (body && body.result === 100) {
         if (!hasData || hasData(body)) return body;
       } else if (body && body.result !== 100) {
+        // 400 业务错：搜歌间歇性保留 1 次重试，其余直接认输换路不重试
+        if (body.result === 400 && path === "search" && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 600));
+          continue;
+        }
         return body;
       }
     } catch (e) {
+      // 429 限流：冷却中转腿 60 秒，不再重试
+      if (httpStatusOf(e) === 429) {
+        coolLeg("relay");
+        return { result: 100, data: {} };
+      }
       last = null;
     }
     if (attempt < 2) {
@@ -1343,6 +1361,21 @@ function isTrialAudioUrl(url) {
  * @param {number} deadlineMs 全局 deadline（毫秒）
  * @returns {Promise<object|null>}
  */
+// ---- 错误码分流（2026-12-13 学付费源语义，用户批准）----
+// 429 限流：该腿冷却 60 秒跳过，不加重限流、其它腿照常竞速；
+// 取播 400 业务错不重试直接换路（搜歌 400 间歇性保留 1 次重试）。
+// 上游正常时零影响，不改成功路径。
+const legCooldownUntil = {};
+function legCooling(name) {
+  return Date.now() < (legCooldownUntil[name] || 0);
+}
+function coolLeg(name) {
+  legCooldownUntil[name] = Date.now() + 60000;
+}
+function httpStatusOf(e) {
+  return e && e.response && e.response.status;
+}
+
 function raceMediaLegs(legs, deadlineMs) {
   return new Promise((resolve) => {
     if (!legs || !legs.length) return resolve(null);
@@ -2163,6 +2196,7 @@ function getDl74520Creds() {
 }
 
 async function dl74520Login() {
+  if (legCooling("dl74520")) return false;
   if (dl74520LoggedIn) return true;
   if (dl74520LoginPromise) return dl74520LoginPromise;
   dl74520LoginPromise = (async () => {
@@ -2181,6 +2215,11 @@ async function dl74520Login() {
         }
         return false;
       } catch (e) {
+        // 429 限流：74520 腿冷却 60 秒，不再打
+        if (httpStatusOf(e) === 429) {
+          coolLeg("dl74520");
+          return false;
+        }
         // 403 = 访问令牌过期，刷新令牌重试一次；其余失败直接认输
         if (e && e.response && e.response.status === 403 && attempt === 0) {
           dl74520Token = "";
@@ -2202,6 +2241,7 @@ async function dl74520Login() {
 // 注意：74520 解析返回的是整首直链（不给试听），不做 HEAD 验大小——
 // 酷狗 320mp3 档实际可能只给 128k 体积，HEAD 验大小会误判成试听。
 async function resolveDl74520Url(platform, songId, quality, extra) {
+  if (legCooling("dl74520")) return null;
   if (!getDl74520Creds()) return null;
   const map = DL74520_QUALITY[platform] || DL74520_QUALITY.qqmusic;
   const keys = map[quality] || map.standard;
@@ -2228,6 +2268,11 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
         if (url) return { url, headers: {} };
       } catch (e) {
         const status = e && e.response && e.response.status;
+        // 429 限流：冷却 60 秒并停掉剩余档位，不加重限流
+        if (status === 429) {
+          coolLeg("dl74520");
+          return null;
+        }
         // 403 访问令牌过期：刷新令牌并重登，重试当前档一次
         if (status === 403 && !tokenRetried) {
           tokenRetried = true;
@@ -2252,7 +2297,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.8.2",
+  version: "0.8.3",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -2399,6 +2444,7 @@ module.exports = {
       // T1 腿 V：QQ 官方 vkey 直连（v0.7.6 新增），与中转同时开火，
       // 第一条验过是整首的胜出；匿名回空 purl 时返回 null，不阻塞其它腿
       const vkeyLeg = (async () => {
+        if (legCooling("vkey")) return null;
         try {
           return await fetchQQVkeyUrl(songmid, mediaId, quality);
         } catch (e) {
@@ -2416,6 +2462,7 @@ module.exports = {
         if (mediaId && mediaId !== songmid) {
           params.mediaId = mediaId;
         }
+        if (legCooling("relay")) return null;
         try {
           const response = await axios.get(API, {
             params,
@@ -2426,8 +2473,10 @@ module.exports = {
             if (isTrialAudioUrl(body.data)) return null;
             return { url: body.data, headers };
           }
+          // 取播 400 业务错只打 1 次不重试，直接靠其它腿
           return null;
         } catch (e) {
+          if (httpStatusOf(e) === 429) coolLeg("relay");
           return null;
         }
       })();

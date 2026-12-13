@@ -659,6 +659,21 @@ function isTrialAudioUrl(url) {
  * @param {number} deadlineMs 全局 deadline（毫秒）
  * @returns {Promise<object|null>}
  */
+// ---- 错误码分流（2026-12-13 学付费源语义，用户批准）----
+// 429 限流：该腿冷却 60 秒跳过，不加重限流、其它腿照常竞速；
+// 取播 400 业务错不重试直接换路（搜歌 400 间歇性保留 1 次重试）。
+// 上游正常时零影响，不改成功路径。
+const legCooldownUntil = {};
+function legCooling(name) {
+  return Date.now() < (legCooldownUntil[name] || 0);
+}
+function coolLeg(name) {
+  legCooldownUntil[name] = Date.now() + 60000;
+}
+function httpStatusOf(e) {
+  return e && e.response && e.response.status;
+}
+
 function raceMediaLegs(legs, deadlineMs) {
   return new Promise((resolve) => {
     if (!legs || !legs.length) return resolve(null);
@@ -1362,6 +1377,7 @@ async function fetchKgOfficialMedia(song, quality) {
       quality: actualQuality,
     };
   } catch (e) {
+    if (httpStatusOf(e) === 429) coolLeg("official");
     return null;
   }
 }
@@ -1642,11 +1658,19 @@ function withKgTopCover(sheet, musicList, extra) {
  * @returns {Promise<object|null>} 中转返回体，失败返回 null
  */
 async function callKgProxy(params, timeout) {
+  if (legCooling("relay")) return null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const response = await axios.get(API, { params, timeout: timeout || 10000 });
       return response.data;
     } catch (e) {
+      const status = httpStatusOf(e);
+      // 429 限流：冷却中转腿 60 秒，不重试；400 业务错确定性失败，不重试
+      if (status === 429) {
+        coolLeg("relay");
+        return null;
+      }
+      if (status === 400) return null;
       if (attempt === 0) {
         await new Promise((r) => setTimeout(r, 600));
       }
@@ -1834,6 +1858,7 @@ function getDl74520Creds() {
 }
 
 async function dl74520Login() {
+  if (legCooling("dl74520")) return false;
   if (dl74520LoggedIn) return true;
   if (dl74520LoginPromise) return dl74520LoginPromise;
   dl74520LoginPromise = (async () => {
@@ -1852,6 +1877,11 @@ async function dl74520Login() {
         }
         return false;
       } catch (e) {
+        // 429 限流：74520 腿冷却 60 秒，不再打
+        if (httpStatusOf(e) === 429) {
+          coolLeg("dl74520");
+          return false;
+        }
         // 403 = 访问令牌过期，刷新令牌重试一次；其余失败直接认输
         if (e && e.response && e.response.status === 403 && attempt === 0) {
           dl74520Token = "";
@@ -1873,6 +1903,7 @@ async function dl74520Login() {
 // 注意：74520 解析返回的是整首直链（不给试听），不做 HEAD 验大小——
 // 酷狗 320mp3 档实际可能只给 128k 体积，HEAD 验大小会误判成试听。
 async function resolveDl74520Url(platform, songId, quality, extra) {
+  if (legCooling("dl74520")) return null;
   if (!getDl74520Creds()) return null;
   const map = DL74520_QUALITY[platform] || DL74520_QUALITY.qqmusic;
   const keys = map[quality] || map.standard;
@@ -1899,6 +1930,11 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
         if (url) return { url, headers: {} };
       } catch (e) {
         const status = e && e.response && e.response.status;
+        // 429 限流：冷却 60 秒并停掉剩余档位，不加重限流
+        if (status === 429) {
+          coolLeg("dl74520");
+          return null;
+        }
         // 403 访问令牌过期：刷新令牌并重登，重试当前档一次
         if (status === 403 && !tokenRetried) {
           tokenRetried = true;
@@ -1922,7 +1958,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.7.2",
+  version: "0.7.3",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",
@@ -2058,10 +2094,13 @@ module.exports = {
 
       // v0.7.0 腿 0：官方直连（dfid + privilege 预检 + v5/url + 验真），
       // 免费歌整首胜出；VIP/失败静默返回 null 落中转/74520，绝不回试听
-      const officialLeg = fetchKgOfficialMedia(song, quality);
+      const officialLeg = legCooling("official")
+        ? Promise.resolve(null)
+        : fetchKgOfficialMedia(song, quality);
 
       // T1 腿 A：中转 1 次（v0.5.2，不重试、不等），URL 过试听黑名单才算胜出
       const relayLeg = (async () => {
+        if (legCooling("relay")) return null;
         try {
           const response = await axios.get(API, {
             params: { id: song.id, quality: qualityCode },
@@ -2074,6 +2113,8 @@ module.exports = {
           }
           return null;
         } catch (e) {
+          // 429 限流冷却中转腿 60 秒；400 等业务错本就只打 1 次不重试
+          if (httpStatusOf(e) === 429) coolLeg("relay");
           return null;
         }
       })();
@@ -2127,18 +2168,21 @@ module.exports = {
    */
   async getLyric(song) {
     let rawLrc = "";
-    // 主路：中转 lyric
-    try {
-      const response = await axios.get(API, {
-        params: { action: "lyric", hash: song.id },
-        timeout: 10000,
-      });
-      const body = response.data;
-      if (body && body.code === 0 && body.data && body.data.lyric) {
-        rawLrc = body.data.lyric;
+    // 主路：中转 lyric（429 冷却期内跳过，直接走官方兜底）
+    if (!legCooling("relay")) {
+      try {
+        const response = await axios.get(API, {
+          params: { action: "lyric", hash: song.id },
+          timeout: 10000,
+        });
+        const body = response.data;
+        if (body && body.code === 0 && body.data && body.data.lyric) {
+          rawLrc = body.data.lyric;
+        }
+      } catch (e) {
+        if (httpStatusOf(e) === 429) coolLeg("relay");
+        // 中转失败，落到官方兜底
       }
-    } catch (e) {
-      // 中转失败，落到官方兜底
     }
     // 兜底：官方歌词接口（fmt=lrc，拿不到再试 fmt=krc 转 LRC）
     if (!rawLrc) {
