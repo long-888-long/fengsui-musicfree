@@ -196,6 +196,12 @@
  *      用于 vkey 的 media_mid 解析、getMusicInfo 与导入单曲；
  *      失败静默落回 fcg_play_single_song。播放竞速、歌词翻译、
  *      评论链路不变，仍不返回试听片段。
+ * v0.8.4 改动（2026-12-14，小更新，升第三位；media_mid 传错修复）：
+ *   官方搜索胜出时 mediaId==songmid，74520 腿此前把 songmid 当
+ *   media_mid 传给解析接口，疑似导致该腿必失败（如《我的天空》）。
+ *   现取播时并行解析真 media_mid（复用 resolveQQMediaMid 缓存，
+ *   与竞速同时开火不串行拖慢），三腿共用；解析不到就省略不传，
+ *   绝不传 songmid 冒充。竞速时序与成功路径不变。
  *
  */
 
@@ -2260,7 +2266,8 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
           author: (extra && extra.author) || "",
           for_play: true,
         };
-        if (extra && extra.mediaMid) body.media_mid = extra.mediaMid;
+        // media_mid 必须是真 strMediaMid，等于 song_id 的是 songmid 冒充，不传
+        if (extra && extra.mediaMid && extra.mediaMid !== String(songId)) body.media_mid = extra.mediaMid;
         const res = await axios.post(DL74520_RESOLVE, body, { timeout: 6000, headers: await dl74520Headers(false) });
         const d = res && res.data;
         const inner = (d && d.data) || {};
@@ -2297,7 +2304,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.8.3",
+  version: "0.8.4",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -2441,12 +2448,19 @@ module.exports = {
       // v0.7.6：新增 vkey 直连腿，与中转同时开火，第一条验过是整首的胜出。
       dl74520Login().catch(() => {});
 
+      // v0.8.4：mediaId 缺失或等于 songmid（官方搜索常态）时，并行解析
+      // 真 media_mid 供三腿共用；与竞速同时开火、带缓存，不串行拖慢起播。
+      // 解析不到为空串，74520 腿省略 media_mid，绝不传 songmid 冒充。
+      const mediaMidPromise = (mediaId && mediaId !== songmid)
+        ? Promise.resolve(mediaId)
+        : resolveQQMediaMid(songmid).catch(() => "");
+
       // T1 腿 V：QQ 官方 vkey 直连（v0.7.6 新增），与中转同时开火，
       // 第一条验过是整首的胜出；匿名回空 purl 时返回 null，不阻塞其它腿
       const vkeyLeg = (async () => {
         if (legCooling("vkey")) return null;
         try {
-          return await fetchQQVkeyUrl(songmid, mediaId, quality);
+          return await fetchQQVkeyUrl(songmid, (await mediaMidPromise) || mediaId, quality);
         } catch (e) {
           return null;
         }
@@ -2489,10 +2503,11 @@ module.exports = {
       const dlLeg = new Promise((resolve) => {
         hedgeTimer = setTimeout(async () => {
           try {
+            const trueMediaMid = await mediaMidPromise;
             const dl = await resolveDl74520Url("qqmusic", songmid, quality, {
               title: song.title,
               author: song.artist,
-              mediaMid: mediaId,
+              mediaMid: (trueMediaMid && trueMediaMid !== songmid) ? trueMediaMid : "",
             });
             resolve(dl || null);
           } catch (e) {
