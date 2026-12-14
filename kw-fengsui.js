@@ -1,5 +1,5 @@
 /**
- * kw.js — 风誰·酷我 插件（风誰制作 · 二开专用版 v0.4.0）
+ * kw.js — 风誰·酷我 插件（风誰制作 · 二开专用版 v0.4.1）
  * ------------------------------------------------------------------
  * 风誰制作，仅供个人使用。
  * 本插件是在 Z·酷我原版（wenshao 原作，Super Z 反编译）基础上
@@ -31,10 +31,22 @@
  *      SSR 前 20 首作兜底）
  *   9. 推荐歌单（v0.3.0 新增）：getRecommendSheetTags /
  *      getRecommendSheetsByTag
- *  10. 播放兜底（v0.3.1 新增）：FreeAPI 失败时走酷我官方
- *      mobi.s 直连（type=convert_url_with_sign，服务端签名），
+ *  10. 播放兜底（v0.3.1 新增）：第一层（v0.4.1 起海棠，
+ *      此前 FreeAPI）失败时走酷我官方 mobi.s 直连
+ *      （type=convert_url_with_sign，服务端签名），
  *      带试听门禁（回包 duration 与已知时长不匹配即丢弃）。
  * ------------------------------------------------------------------
+ * v0.4.1 改动（2026-12-14，小更新，升第三位；中转解析被撤补腿）：
+ *   1. 播放第一层 FreeAPI /song/{id}/url（ws.suol.cc 解析被撤、
+ *      主腿已死）换海棠 musicapi.haitangw.net/music/kw.php
+ *      （id/type=json/level，timeout 6s）；档位 low/standard→
+ *      standard、high/super→exhigh（加密 .mflac 跳过、落
+ *      mobi.s，不返回播不了的链）。code≠200/无 url/429 一律
+ *      静默落第二层 mobi.s，不重试（本文件原无 429 冷却机制）。
+ *      原先验 /song/{id} 一并去掉，少一跳。
+ *   2. 现有 HEAD 验大小 fail-closed 试听门禁原样套在海棠 URL
+ *      上；BASE_URL 未动，搜索（官方 r.s 腿在跑）/歌词/详情
+ *      仍走原路，mobi.s 第二层一字未动。
  * v0.4.0 改动（2026-12-12，大更新，升第二位；可靠性方案酷我部分）：
  *   1. 评论修通：旧参数集少了 App 接口必需参数（aapiver/prod/
  *      digest/msgflag/newver），酷我才回 code 600，不是 IP 被拦。
@@ -196,9 +208,9 @@
  *   播放/详情时 getMusicInfo 会从 /song/{id} 取回真实秒数。
  *   不为每个搜索结果多调 20 次详情接口补时长（太慢），宿主
  *   刷新详情时会自动补全。
- * 播放兜底（v0.3.1）：FreeAPI → 酷我官方 mobi.s 直连
- *   （带试听门禁）；两层都拿不到返回 null，不抛错。签名直链
- *   有时效，点播时现抓，不缓存。
+ * 播放兜底（v0.3.1，v0.4.1 第一层换海棠）：海棠 → 酷我官方
+ *   mobi.s 直连（带试听门禁）；两层都拿不到抛错（v0.3.2 起），
+ *   好让 App 降档重试。签名直链有时效，点播时现抓，不缓存。
  * ------------------------------------------------------------------
  * 字段约定：返回的歌曲对象统一为 MusicFree 通用 schema
  *   { id, platform, title, artist, album, artwork, duration }
@@ -234,7 +246,7 @@ const KW_RS_COMMON = {
 const KW_RS_PAGE_SIZE = 20;
 
 
-// v0.3.1：酷我官方直连兜底 mobi.s（FreeAPI 失败时才走）。
+// v0.3.1：酷我官方直连兜底 mobi.s（第一层失败时才走）。
 // type=convert_url_with_sign 由服务端签名，客户端不用算签名，
 // 不走第三方中转；surl=1 让服务器直接回 https 直链。
 // 音质映射照抄 jiexiang 源“后端 8：酷我官方”。
@@ -299,14 +311,18 @@ const KW_BD_API = "https://bd-api.kuwo.cn/api/service/playlist";
 
 
 /**
- * 音质映射：把宿主统一的音质档位（super/high/standard/low）
- * 转成酷我后端识别的字符串
+ * v0.4.1：播放第一层海棠（中转 ws.suol.cc 解析被撤、FreeAPI
+ * 主腿已死后补的腿）。回包 {code:200,data:{url}}，url 为
+ * car-er.kuwo.cn 直链。档位映射：low/standard→standard、
+ * high/super→exhigh——super 再往上是加密 .mflac，播不了，
+ * 宁可 exhigh 整首，也不返回假无损。
  */
-const QUALITY_MAP = {
-  super: "flac", // 无损 FLAC
-  high: "320", // 320 kbps MP3
-  standard: "128", // 128 kbps MP3
-  low: "128", // 低音质同样落到 128
+const KW_HAITANG = "https://musicapi.haitangw.net/music/kw.php";
+const KW_HAITANG_LEVEL = {
+  low: "standard",
+  standard: "standard",
+  high: "exhigh",
+  super: "exhigh",
 };
 
 
@@ -1568,7 +1584,7 @@ async function fetchKwCommentsClassic(sid, pageNo) {
  * 的 HEAD 失败/无长度时放行，让 HEAD 没跑通的试听漏过去了；现在 HEAD
  * 重试一次（超时放宽到 3 秒），两次都探不到长度时当试听处理（第一层作
  * 失败、落 mobi.s），不再放行未经验证的 URL。
- * @param {string} url FreeAPI 返回的播放链接
+ * @param {string} url 第一层返回的播放链接（v0.4.1 起海棠）
  * @param {number} durationSec 已知时长（秒），0 表示未知
  * @returns {Promise<boolean>} true = 是试听或无法验证（丢弃），false = 放行
  */
@@ -1594,7 +1610,44 @@ async function isKwTrialUrl(url, durationSec) {
 
 
 /**
- * v0.3.1：调酷我官方 mobi.s 拿播放直链（FreeAPI 失败时的第二层）。
+ * v0.4.1：调海棠拿播放直链（播放第一层，替已死的 FreeAPI /url）。
+ * code≠200、无 url、加密 .mflac、429/超时等任何失败一律返回
+ * null 静默落第二层 mobi.s，不重试（本文件原无 429 冷却机制，
+ * 不为这一条腿新加）。试听门禁不在这里，由调用方拿 url 后走
+ * isKwTrialUrl HEAD 验大小（fail-closed，原样保留）。
+ * @param {{id: string, rid?: string, musicrid?: string}} song 歌曲对象
+ * @param {string} quality 音质档位 super/high/standard/low
+ * @returns {Promise<string|null>} 直链或 null（失败/加密格式）
+ */
+async function fetchKwHaitangUrl(song, quality) {
+  const id = kwNumericId(song.rid || song.musicrid || song.id || "");
+  if (!id) return null;
+  let resp;
+  try {
+    resp = await axios.get(KW_HAITANG, {
+      params: {
+        id: id,
+        type: "json",
+        level: KW_HAITANG_LEVEL[quality] || "standard",
+      },
+      timeout: 6000,
+    });
+  } catch (e) {
+    return null; // 含 429：不重试，直接落 mobi.s
+  }
+  const body = resp.data || {};
+  const url = body.data && body.data.url;
+  if (Number(body.code) !== 200 || typeof url !== "string" || !url) {
+    return null;
+  }
+  // 加密 .mflac 播不了（带 query 也算），跳过落 mobi.s
+  if (/\.mflac$/i.test(url.split(/[?#]/)[0])) return null;
+  return url;
+}
+
+
+/**
+ * v0.3.1：调酷我官方 mobi.s 拿播放直链（第一层失败时的第二层）。
  * 只取 jiexiang 源“后端 8：酷我官方”的写法，第三方中转与手机版/
  * 车机版变体一律不采用。试听门禁：回包 duration（秒）与已知时长
  * 不匹配时返回 null——已知时长 D 时回包 < 0.5×D 即试听；D 未知
@@ -1652,7 +1705,7 @@ async function fetchKwMobiUrl(song, quality) {
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.4.0",
+  version: "0.4.1",
 
   primaryKey: ["id"],
 
@@ -1826,47 +1879,24 @@ module.exports = {
    * @returns {{url: string, headers: object}}
    */
   async getMediaSource(song, quality) {
-    const qualityCode = QUALITY_MAP[quality] || "128";
-
-    // 第一层：FreeAPI（现行逻辑，请求本身一字未动；v0.3.1 起失败
-    // 不再抛错，静默走第二层）。v0.1.1 的先验逻辑仍在：上游 /url
-    // 对不存在的 id 也会照常拼出一条链接，先调 /song/{id} 验一下，
-    // 不存在就走兜底，不直接返回错链。
-    try {
-      const check = await axios.get(
-        API + "/song/" + encodeURIComponent(song.id),
-        { timeout: 15000 }
-      );
-      if (check.data && check.data.ok && check.data.data) {
-        const response = await axios.get(
-          API + "/song/" + encodeURIComponent(song.id) + "/url",
-          {
-            params: { quality: qualityCode },
-
-            timeout: 25000,
-          }
-        );
-        const body = response.data;
-        if (body && body.ok && body.data && body.data.url) {
-          // v0.3.4：第一层试听门禁——FreeAPI 间歇返回通用 12.7 秒试听
-          // （约 77KB，不同歌同一文件）；HEAD 验大小，判试听则当本层
-          // 失败、静默落第二层 mobi.s，不直接返回
-          const trial = await isKwTrialUrl(body.data.url, song.duration);
-          if (!trial) {
-            return {
-              url: body.data.url,
-
-              headers: {
-                "User-Agent": UA,
-
-                Referer: "http://www.kuwo.cn/",
-              },
-            };
-          }
-        }
+    // 第一层：海棠（v0.4.1，中转解析被撤后替 FreeAPI /url；
+    // 失败不抛错，静默走第二层）。原 FreeAPI 的先验 /song/{id}
+    // 一并去掉——海棠 code≠200/无 url 已能判失败，少一跳。
+    const haitangUrl = await fetchKwHaitangUrl(song, quality);
+    if (haitangUrl) {
+      // v0.3.4/v0.3.5：第一层试听门禁原样保留——HEAD 验大小
+      // fail-closed，判试听或探不到长度则当本层失败、静默落
+      // 第二层 mobi.s，不直接返回未验证的 URL
+      const trial = await isKwTrialUrl(haitangUrl, song.duration);
+      if (!trial) {
+        return {
+          url: haitangUrl,
+          headers: {
+            "User-Agent": UA,
+            Referer: "http://www.kuwo.cn/",
+          },
+        };
       }
-    } catch (e) {
-      // FreeAPI 失败：静默走第二层，不抛错
     }
 
     // 第二层：mobi.s 官方直连兜底（v0.3.1），试听门禁在内；

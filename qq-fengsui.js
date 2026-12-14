@@ -202,6 +202,11 @@
  *   现取播时并行解析真 media_mid（复用 resolveQQMediaMid 缓存，
  *   与竞速同时开火不串行拖慢），三腿共用；解析不到就省略不传，
  *   绝不传 songmid 冒充。竞速时序与成功路径不变。
+ * v0.8.5 改动（2026-12-14，小更新，升第三位；中转已死补腿）：
+ *   ws.suol.cc 域名解析被撤，播放的中转腿（song/url）替换为 vkeys
+ *   腿（api.vkeys.cn，档位 6/8/10 显式传、禁用默认 Hi-Res），
+ *   URL 过试听黑名单 + HEAD 验大小 fail-closed 才胜出；搜索、
+ *   官方 vkey、74520 与竞速时序（700ms hedge、12s deadline）不变。
  *
  */
 
@@ -220,13 +225,16 @@ const UA =
   "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 /**
- * 音质映射：把宿主统一的音质档位转成 QQ 音乐后端识别的字符串
+ * vkeys 播放腿音质映射（v0.8.5 替换已死的中转腿）：宿主档位 →
+ * api.vkeys.cn 的 quality 值 + 该档码率（kbps，HEAD 验大小折算用）。
+ * 档位必须显式传，禁用其默认 Hi-Res。FLAC 码率可变，super 的
+ * kbps 只是回包无 kbps 时的兜底估算（0.5× 阈值下实际 ≥400k 放行）。
  */
-const QUALITY_MAP = {
-  super: "flac",
-  high: "320",
-  standard: "128",
-  low: "m4a",
+const VKEYS_QUALITY_MAP = {
+  low: { q: 6, kbps: 128 },
+  standard: { q: 6, kbps: 128 },
+  high: { q: 8, kbps: 320 },
+  super: { q: 10, kbps: 800 },
 };
 
 /**
@@ -2304,7 +2312,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.8.4",
+  version: "0.8.5",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -2411,7 +2419,6 @@ module.exports = {
    * @param {string} quality 音质档位
    */
   async getMediaSource(song, quality) {
-    const qualityCode = QUALITY_MAP[quality] || "128";
     // v0.5.7：空歌曲对象直接报干净错误，不抛 TypeError
     if (!song || !song.id) {
       throw new Error("无法获取播放链接，请稍后重试");
@@ -2455,7 +2462,7 @@ module.exports = {
         ? Promise.resolve(mediaId)
         : resolveQQMediaMid(songmid).catch(() => "");
 
-      // T1 腿 V：QQ 官方 vkey 直连（v0.7.6 新增），与中转同时开火，
+      // T1 腿 V：QQ 官方 vkey 直连（v0.7.6 新增），与 vkeys 同时开火，
       // 第一条验过是整首的胜出；匿名回空 purl 时返回 null，不阻塞其它腿
       const vkeyLeg = (async () => {
         if (legCooling("vkey")) return null;
@@ -2466,36 +2473,60 @@ module.exports = {
         }
       })();
 
-      // T1 腿 A：中转 1 次，URL 过试听黑名单才算胜出
-      const relayLeg = (async () => {
-        const params = {
-          path: "song/url",
-          id: songmid,
-          type: qualityCode,
-        };
-        if (mediaId && mediaId !== songmid) {
-          params.mediaId = mediaId;
-        }
-        if (legCooling("relay")) return null;
+      // T1 腿 A：vkeys（v0.8.5 替换已死的 ws.suol.cc 中转腿），与
+      // vkey 同时开火；URL 过试听黑名单 + HEAD 验大小才算胜出。
+      // 响应 {code:0,data:{url,kbps,songMID}}，url 为 QQ CDN 直链。
+      const vkeysLeg = (async () => {
+        if (legCooling("vkeys")) return null;
+        const tier = VKEYS_QUALITY_MAP[quality] || VKEYS_QUALITY_MAP.standard;
         try {
-          const response = await axios.get(API, {
-            params,
-            timeout: 8000,
-          });
+          const response = await axios.get(
+            "https://api.vkeys.cn/music/tencent/song/link",
+            {
+              params: { mid: songmid, quality: tier.q },
+              headers: { "User-Agent": UA },
+              timeout: 6000,
+            }
+          );
           const body = response.data;
-          if (body && body.result === 100 && body.data) {
-            if (isTrialAudioUrl(body.data)) return null;
-            return { url: body.data, headers };
+          const url = body && body.code === 0 && body.data && body.data.url;
+          // code!==0 或无 url：不重试，直接靠其它腿
+          if (!url || typeof url !== "string") return null;
+          if (isTrialAudioUrl(url)) return null;
+          // HEAD 验大小（kw 0.3.5 fail-closed 同款，单次 3s 不重试
+          // 免拖慢竞速）：已知时长按码率折算（回包 kbps 优先，降档
+          // 时不误杀整首；无 kbps 用档位码率），<0.5×期望判试听；
+          // 时长未知下限 500KB；探不到长度当试听丢弃，不放行。
+          let len = 0;
+          try {
+            const head = await axios.head(url, {
+              headers,
+              timeout: 3000,
+              maxRedirects: 5,
+            });
+            len = Number(head.headers && head.headers["content-length"]) || 0;
+          } catch (e) {
+            len = 0;
           }
-          // 取播 400 业务错只打 1 次不重试，直接靠其它腿
-          return null;
+          if (!len) return null;
+          const dur = Number(song.duration) || 0;
+          if (dur > 0) {
+            const kbpsRaw = parseFloat(body.data.kbps); // 回包形如 "128kbps"
+            const kbps = kbpsRaw > 0 ? kbpsRaw : tier.kbps;
+            const expected = dur * kbps * 128; // kbps→字节/秒：kbps×1000/8
+            if (len < expected * 0.5) return null;
+          } else if (len < 500 * 1024) {
+            return null;
+          }
+          return { url, headers };
         } catch (e) {
-          if (httpStatusOf(e) === 429) coolLeg("relay");
+          // 429 限流冷却 60 秒；400 等业务错只打 1 次不重试
+          if (httpStatusOf(e) === 429) coolLeg("vkeys");
           return null;
         }
       })();
 
-      // T1 腿 B：74520 解析，700ms hedge——中转若快速回整首则不触发
+      // T1 腿 B：74520 解析，700ms hedge——vkey/vkeys 若快速回整首则不触发
       // v0.7.0：74520 解析兜底——本平台拿不到链接时走 74520 解析同平台同首歌
       // （QQ 付费歌 320k 可解析；不填账号时静默跳过，直接报干净错误）
       // 已删：Meting（无 VIP 且在退化）、酷狗跨平台（74520 已覆盖同平台 VIP）
@@ -2516,8 +2547,8 @@ module.exports = {
         }, 700);
       });
 
-      // T1：第一条带有效 URL 的胜出；全局 deadline 8s
-      const winner = await raceMediaLegs([vkeyLeg, relayLeg, dlLeg], 12000);
+      // T1：第一条带有效 URL 的胜出；全局 deadline 12s
+      const winner = await raceMediaLegs([vkeyLeg, vkeysLeg, dlLeg], 12000);
       if (hedgeTimer) clearTimeout(hedgeTimer);
       if (winner && winner.url) {
         setCachedMediaUrl(cacheKey, winner);

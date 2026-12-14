@@ -152,6 +152,12 @@
  *   6. 搜歌竞速加第二条官方腿 POST /api/cloudsearch/pc，与原官方
  *      搜索、中转 cloudsearch 三路竞速，谁先带数据用谁。
  *   播放链（中转+74520 竞速、试听验真）一字未动。
+ * v0.3.4 改动（2026-12-14，小更新，升第三位）：中转 ws.suol.cc 解析
+ *   被撤已死，播放腿 A 换海棠 musicapi.haitangw.net（wy_song_kw.php，
+ *   level=standard/exhigh/lossless），timeout cap 6s 不阻塞竞速；
+ *   验大小 fail-closed（响应 size 与时长折算，<0.5×期望判试听拒掉，
+ *   size 缺失 HEAD 探长度、探不到拒掉）；429 冷却 60s。搜索、74520
+ *   腿与竞速时序（700ms hedge、12000ms deadline）一字未动。
  *
  */
 
@@ -525,6 +531,123 @@ async function verifyRelayAudioUrl(url, size, br, durationSec, quality, requeste
 }
 
 /**
+ * 海棠腿（v0.3.4）：中转解析被撤后补的播放腿。
+ * GET https://musicapi.haitangw.net/music/wy_song_kw.php?id=<id>&level=<lv>
+ * 响应 {code:200,data:{url,size:"8.92 MB",duration:"3分53秒",quality}}。
+ * 档位：low/standard→standard、high→exhigh、super→lossless。
+ * 海棠首调可能极慢（冷启动实测 115s、热了 0.5s），timeout 必须 cap
+ * 6000，绝不阻塞与 74520 的竞速；超时/异常静默返回 null 靠其它腿。
+ */
+const HAITANG_LEVEL = { low: "standard", standard: "standard", high: "exhigh", super: "lossless" };
+// 各档期望码率（bps）：standard 实给约 128k、exhigh 320k、lossless
+// FLAC 可变码率取 800k 作期望（阈值 0.5× 即隐含码率下限 400k，
+// 试听/被降档的 mp3 都会被判掉，正常 FLAC 不误杀）。
+const HAITANG_EXPECTED_BR = { standard: 128000, exhigh: 320000, lossless: 800000 };
+// 海棠档位 → 宿主实际档位（standard 实给 128k，如实报 low 不冒充）
+const HAITANG_QUALITY = { standard: "low", exhigh: "high", lossless: "super" };
+
+/** 解析海棠 size 字段："8.92 MB" / "892 KB" / 纯数字字节 → 字节数，解析不了返回 0 */
+function parseHaitangSize(size) {
+  if (typeof size === "number" && size > 0) return size;
+  if (!size || typeof size !== "string") return 0;
+  const m = /([\d.]+)\s*(B|KB|MB|GB)?/i.exec(size.replace(/,/g, ""));
+  if (!m) return 0;
+  const n = parseFloat(m[1]);
+  if (!n || n <= 0) return 0;
+  const unit = (m[2] || "B").toUpperCase();
+  const mult = { B: 1, KB: 1024, MB: 1024 * 1024, GB: 1024 * 1024 * 1024 }[unit] || 1;
+  return n * mult;
+}
+
+/** 解析海棠 duration 字段："3分53秒" / "03:53" / 纯秒数 → 秒，解析不了返回 0 */
+function parseHaitangDuration(duration) {
+  if (typeof duration === "number" && duration > 0) return duration;
+  if (!duration || typeof duration !== "string") return 0;
+  const s = duration.trim();
+  let m = /(?:(\d+)\s*时)?\s*(?:(\d+)\s*分)?\s*(\d+)\s*秒/.exec(s);
+  if (m) return (Number(m[1]) || 0) * 3600 + (Number(m[2]) || 0) * 60 + Number(m[3]);
+  m = /^(?:(\d+):)?(\d+):(\d+)$/.exec(s);
+  if (m) return (Number(m[1]) || 0) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+  const n = Number(s);
+  return n > 0 ? n : 0;
+}
+
+/** 海棠 quality 字段 → 宿主档位；认不出返回 null（调用方按所请档位推定） */
+function haitangActualQuality(quality) {
+  if (quality == null) return null;
+  const q = String(quality).toLowerCase();
+  if (/lossless|flac|super|无损/.test(q)) return "super";
+  if (/exhigh|320/.test(q)) return "high";
+  if (/standard|128|192/.test(q)) return "low";
+  return null;
+}
+
+async function resolveHaitangUrl(song, quality, headers) {
+  if (legCooling("haitang")) return null;
+  const songId = song._songId || song.id;
+  const level = HAITANG_LEVEL[quality] || "exhigh";
+  try {
+    const response = await axios.get(
+      "https://musicapi.haitangw.net/music/wy_song_kw.php",
+      {
+        params: { id: songId, level },
+        timeout: 6000,
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        },
+      }
+    );
+    const body = response.data || {};
+    // 429 限流冷却海棠腿 60 秒；400/404 等业务错本就只打 1 次不重试
+    if (body.code === 429) {
+      coolLeg("haitang");
+      return null;
+    }
+    if (body.code !== 200) return null;
+    const data = body.data || {};
+    const url = data.url || null;
+    if (!url) return null;
+    if (isTrialAudioUrl(url)) return null;
+    // lossless 回加密文件（.ncm 等）/异常档位：该档返回 null 靠其它腿
+    const urlPath = String(url).split(/[?#]/)[0].toLowerCase();
+    if (/\.(ncm|mflac|mgg|qmc\w*|kgm|kwm)$/.test(urlPath)) return null;
+    if (/encrypt|加密/.test(String(data.quality || "").toLowerCase())) return null;
+
+    // 验大小 fail-closed：优先响应 size 与时长折算，<0.5×期望判试听；
+    // size 缺失则 HEAD 探长度（timeout 3000），探不到返回 null。
+    const songDur = Number(song.duration) || 0;
+    const respDur = parseHaitangDuration(data.duration);
+    // 响应时长明显短于歌曲时长 = 只给了试听片段
+    if (songDur > 0 && respDur > 0 && respDur < songDur * 0.5) return null;
+    const dur = songDur > 0 ? songDur : respDur;
+    if (!dur) return null; // 没时长无从折算验真，fail-closed 靠其它腿
+    let size = parseHaitangSize(data.size);
+    if (!size) {
+      try {
+        const head = await axios.head(url, { timeout: 3000, maxRedirects: 5, headers });
+        size = Number(head.headers && head.headers["content-length"]) || 0;
+      } catch (e) {
+        return null;
+      }
+      if (!size) return null;
+    }
+    const expected = (dur * (HAITANG_EXPECTED_BR[level] || 320000)) / 8;
+    if (size < expected * 0.5) return null;
+    if (!passesSizeFloor(size, dur)) return null;
+
+    const res = { url, headers };
+    const aq = haitangActualQuality(data.quality) || HAITANG_QUALITY[level];
+    if (aq && Q_RANK[aq] < (Q_RANK[quality] ?? 2)) res.quality = aq;
+    return res;
+  } catch (e) {
+    if (httpStatusOf(e) === 429) coolLeg("haitang");
+    return null;
+  }
+}
+
+/**
  * 播放腿竞速（T1）：多条腿并行，第一条带有效 URL 的胜出；全局 deadline
  * 内都没胜出返回 null。失败/空腿不阻塞其它腿。
  * @param {Array<Promise<object|null>>} legs 每条腿返回 {url, headers} 或 null
@@ -801,7 +924,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.3.3",
+  version: "0.3.4",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
@@ -1026,19 +1149,18 @@ module.exports = {
 
   /**
    * 获取播放地址
-   * v0.2.4：竞速 + 验真链 + 缓存（T1/T2/T4）——中转立即开火，74520 设
-   * 700ms hedge（中转快速回整首则 74520 不触发；中转慢/空/试听时 74520
-   * 已在途）；第一条验过是整首的胜出，另一路取消；全局 deadline 8s；
+   * v0.2.4：竞速 + 验真链 + 缓存（T1/T2/T4）——腿 A 立即开火，74520 设
+   * 700ms hedge（腿 A 快速回整首则 74520 不触发；腿 A 慢/空/试听时 74520
+   * 已在途）；第一条验过是整首的胜出，另一路取消；全局 deadline 12s；
    * 已验过的整首链接缓存 5 分钟，同歌同音质同时只取一次。
-   * 试听判断：黑名单 → 体积下限/信号1/2 → 探针（大小未知时），
-   * 已知是试听的中转链接绝不返回（宁可报无音源）。
+   * v0.3.4：腿 A 由中转换海棠（中转解析被撤已死），验大小 fail-closed，
+   * 已知是试听的链接绝不返回（宁可报无音源）；竞速时序不变。
    * gdstudio/星海/Meting/酷狗跨平台已删（见下“已删”）。
    * @param {{_songId?: string, id: string, duration?: number}} song 歌曲对象
    * @param {string} quality 音质档位
    */
   async getMediaSource(song, quality) {
     const songId = song._songId || song.id;
-    const br = BR_MAP[quality] || 320000;
     const headers = {
       Referer: "https://music.163.com/",
       "User-Agent":
@@ -1054,45 +1176,15 @@ module.exports = {
     if (pending) return pending;
 
     const task = (async () => {
-      // v0.2.4：发中转的同时就启动 74520 登录（已登录直接复用会话），
-      // 这样 hedge 到时解析不用再等登录；中转给整首时登录会话留待下次用。
+      // v0.2.4：发腿 A 的同时就启动 74520 登录（已登录直接复用会话），
+      // 这样 hedge 到时解析不用再等登录；腿 A 给整首时登录会话留待下次用。
       // 无账号时 dl74520Login 直接返回 false，不发请求、不阻塞。
       dl74520Login().catch(() => {});
 
-      // T1 腿 A：中转立即开火，验过是整首才算胜出
-      const relayLeg = (async () => {
-        if (legCooling("relay")) return null;
-        try {
-          const response = await axios.get(SERVER + "song/url", {
-            params: { id: songId, br },
-            timeout: 8000,
-          });
-          const data = (response.data && response.data.data) || [];
-          const item = data[0] || {};
-          const url = item.url || null;
-          if (!url) return null;
-          const ok = await verifyRelayAudioUrl(
-            url,
-            item.size,
-            item.br,
-            song.duration,
-            quality,
-            br
-          );
-          if (!ok) return null;
-          // 中转实际码率低于所要档位时，如实返回实际档位（不冒充高音质）
-          const res = { url, headers };
-          const aq = brToQuality(item.br);
-          if (aq && Q_RANK[aq] < (Q_RANK[quality] ?? 2)) res.quality = aq;
-          return res;
-        } catch (e) {
-          // 429 限流冷却中转腿 60 秒；400 等业务错本就只打 1 次不重试
-          if (httpStatusOf(e) === 429) coolLeg("relay");
-          return null;
-        }
-      })();
+      // T1 腿 A：海棠立即开火（v0.3.4 替中转），验过是整首才算胜出
+      const haitangLeg = resolveHaitangUrl(song, quality, headers);
 
-      // T1 腿 B：74520 解析，700ms hedge——中转若快速回整首则不触发
+      // T1 腿 B：74520 解析，700ms hedge——海棠若快速回整首则不触发
       let hedgeTimer = null;
       const dlLeg = new Promise((resolve) => {
         hedgeTimer = setTimeout(async () => {
@@ -1108,8 +1200,8 @@ module.exports = {
         }, 700);
       });
 
-      // T1：第一条验过是整首的胜出；全局 deadline 8s
-      const winner = await raceMediaLegs([relayLeg, dlLeg], 12000);
+      // T1：第一条验过是整首的胜出；全局 deadline 12s
+      const winner = await raceMediaLegs([haitangLeg, dlLeg], 12000);
       if (hedgeTimer) clearTimeout(hedgeTimer);
       if (winner && winner.url) {
         setCachedMediaUrl(cacheKey, winner);
