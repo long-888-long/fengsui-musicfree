@@ -121,6 +121,12 @@
  *   3. 专辑详情官方优先：mobilecdn album/song，中转 playlist_songs 与
  *      special/song 兜底。
  *   歌词/评论/榜单/歌单/歌手逻辑不变。
+ * v0.7.4 改动（2026-12-14，小更新，升第三位；提速全做）：
+ *   死中转 ws.suol.cc 搜歌/播放/歌词腿全摘（官方双腿搜歌、
+ *   官方 dfid 播放、官方歌词直走，不再陪跑/串行等死腿）；
+ *   callKgProxy 改立即认输桩，各方法直落官方兜底；导入
+ *   短链解析死腿摘除。HEAD 验大小超时 3s→1.5s，门禁不变。
+ *   酷狗 VIP 仍无合规新腿（74520 解不了），如实保留缺口。
  *
  */
 
@@ -128,9 +134,8 @@ const axios = require("axios");
 const CryptoJS = require("crypto-js");
 const bigInt = require("big-integer");
 
-// 后端代理基础地址
-const BASE_URL = "http://ws.suol.cc/kg/kg.php";
-const API = BASE_URL;
+// v0.7.4：原中转 ws.suol.cc 解析被撤已死，BASE_URL/API
+// 摘除；callKgProxy 改立即认输桩（见下）。
 
 // 酷狗官方移动端接口（歌手信息用，中转只会搜歌）
 // singer/search、singer/info、singer/song、singer/album 均无需登录
@@ -1352,7 +1357,7 @@ async function fetchKgOfficialMedia(song, quality) {
 
     // HEAD 体积门禁：探到长度时按 128k 期望体积的 0.5 倍判试听
     try {
-      const head = await axios.head(url, { timeout: 3000, maxRedirects: 5 });
+      const head = await axios.head(url, { timeout: 1500, maxRedirects: 5 });
       const len =
         Number(head && head.headers && head.headers["content-length"]) || 0;
       if (len > 0 && duration > 0 && len < duration * 16 * 1024 * 0.5) {
@@ -1651,31 +1656,10 @@ function withKgTopCover(sheet, musicList, extra) {
 }
 
 /**
- * 中转调用带一次重试（v0.4.8 新增）
- * 中转间歇失败时静默重试一次（间隔 600ms），再失败返回 null，不抛错。
- * @param {object} params 中转请求参数
- * @param {number} timeout 超时（毫秒）
- * @returns {Promise<object|null>} 中转返回体，失败返回 null
+ * v0.7.4：原中转调用，中转已死改立即认输桩（不发请求、
+ * 不等待），各方法直落官方兜底；中转若复活需发版恢复。
  */
 async function callKgProxy(params, timeout) {
-  if (legCooling("relay")) return null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const response = await axios.get(API, { params, timeout: timeout || 10000 });
-      return response.data;
-    } catch (e) {
-      const status = httpStatusOf(e);
-      // 429 限流：冷却中转腿 60 秒，不重试；400 业务错确定性失败，不重试
-      if (status === 429) {
-        coolLeg("relay");
-        return null;
-      }
-      if (status === 400) return null;
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 600));
-      }
-    }
-  }
   return null;
 }
 
@@ -1958,7 +1942,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.7.3",
+  version: "0.7.4",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",
@@ -2043,25 +2027,12 @@ module.exports = {
     }
     // v0.7.0：官方双腿（complexsearch + mobilecdn）与中转并行抢，谁先带数据用谁；
     // 官方结果带专辑 id/权益，播放可走官方腿
-    const relayP = (async () => {
-      try {
-        const response = await axios.get(API, {
-          params: { msg: keyword, num: 20 },
-          timeout: 10000,
-        });
-        const body = response.data;
-        if (body && body.code === 0 && Array.isArray(body.data) && body.data.length) {
-          return { isEnd: true, data: body.data.map(normalizeSong) };
-        }
-      } catch (e) {}
-      return null;
-    })();
     const officialP = (async () => {
       const fb = await searchOfficialKugouSong(keyword, page || 1);
       if (fb && Array.isArray(fb.data) && fb.data.length) return fb;
       return null;
     })();
-    const won = await raceFirstWithData([relayP, officialP]);
+    const won = await raceFirstWithData([officialP]);
     return won || { isEnd: true, data: [] };
   },
 
@@ -2076,7 +2047,6 @@ module.exports = {
    * @param {string}       quality 音质档位
    */
   async getMediaSource(song, quality) {
-    const qualityCode = QUALITY_MAP[quality] || "128";
     const headers = { "User-Agent": UA, Referer: "http://www.kugou.com/" };
     const cacheKey = "kg:" + song.id + ":" + (quality || "standard");
 
@@ -2099,25 +2069,6 @@ module.exports = {
         : fetchKgOfficialMedia(song, quality);
 
       // T1 腿 A：中转 1 次（v0.5.2，不重试、不等），URL 过试听黑名单才算胜出
-      const relayLeg = (async () => {
-        if (legCooling("relay")) return null;
-        try {
-          const response = await axios.get(API, {
-            params: { id: song.id, quality: qualityCode },
-            timeout: 8000,
-          });
-          const body = response.data;
-          if (body && body.code === 0 && body.data && body.data.url) {
-            if (isTrialAudioUrl(body.data.url)) return null;
-            return { url: body.data.url, headers };
-          }
-          return null;
-        } catch (e) {
-          // 429 限流冷却中转腿 60 秒；400 等业务错本就只打 1 次不重试
-          if (httpStatusOf(e) === 429) coolLeg("relay");
-          return null;
-        }
-      })();
 
       // T1 腿 B：74520 解析，700ms hedge——中转若快速回整首则不触发
       // v0.6.2：中转失败后走 74520 兜底（2026-11-24 中转大面积 404 回退）。
@@ -2139,7 +2090,7 @@ module.exports = {
 
       // T1：第一条带有效 URL 的胜出；全局 deadline 8s
       // v0.7.0：官方腿加入竞速，deadline 不变，官方腿不能拖住播放
-      const winner = await raceMediaLegs([officialLeg, relayLeg, dlLeg], 12000);
+      const winner = await raceMediaLegs([officialLeg, dlLeg], 12000);
       if (hedgeTimer) clearTimeout(hedgeTimer);
       if (winner && winner.url) {
         setCachedMediaUrl(cacheKey, winner);
@@ -2168,23 +2119,7 @@ module.exports = {
    */
   async getLyric(song) {
     let rawLrc = "";
-    // 主路：中转 lyric（429 冷却期内跳过，直接走官方兜底）
-    if (!legCooling("relay")) {
-      try {
-        const response = await axios.get(API, {
-          params: { action: "lyric", hash: song.id },
-          timeout: 10000,
-        });
-        const body = response.data;
-        if (body && body.code === 0 && body.data && body.data.lyric) {
-          rawLrc = body.data.lyric;
-        }
-      } catch (e) {
-        if (httpStatusOf(e) === 429) coolLeg("relay");
-        // 中转失败，落到官方兜底
-      }
-    }
-    // 兜底：官方歌词接口（fmt=lrc，拿不到再试 fmt=krc 转 LRC）
+    // v0.7.4：只走官方歌词接口（fmt=lrc，拿不到再试 fmt=krc 转 LRC）
     if (!rawLrc) {
       rawLrc = await fetchKugouLyricOfficial(song);
     }
@@ -2730,22 +2665,6 @@ module.exports = {
           text.match(/[?&](?:id|specialid|listid)=(\d+)/);
         if (listidMatch) {
           listid = listidMatch[1];
-        }
-      }
-      // 仍然没有就调后端解析短链
-      if (!gcid && !listid) {
-        try {
-          const response = await axios.get(API, {
-            params: { action: "resolve_share", url: text },
-            timeout: 25000,
-          });
-          const body = response.data;
-          if (body && body.status === 1 && body.data) {
-            gcid = body.data.gcid || "";
-            listid = body.data.listid || "";
-          }
-        } catch (e) {
-          // 解析失败忽略，下面会返回 null
         }
       }
     } else if (/^gcid_/i.test(text)) {

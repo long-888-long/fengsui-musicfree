@@ -152,6 +152,11 @@
  *   6. 搜歌竞速加第二条官方腿 POST /api/cloudsearch/pc，与原官方
  *      搜索、中转 cloudsearch 三路竞速，谁先带数据用谁。
  *   播放链（中转+74520 竞速、试听验真）一字未动。
+ * v0.3.5 改动（2026-12-14，小更新，升第三位；提速全做）：
+ *   死中转 ws.suol.cc 搜歌竞速腿与其余方法死腿全摘（补封面/
+ *   详情/歌词/歌手/歌单补全/导入原串行挡在官方前面等超时），
+ *   全改官方直连；大歌单用官方 trackIds + song/detail 批量
+ *   补全。HEAD/Range 探针超时 3s→1.5s，门禁不变。
  * v0.3.4 改动（2026-12-14，小更新，升第三位）：中转 ws.suol.cc 解析
  *   被撤已死，播放腿 A 换海棠 musicapi.haitangw.net（wy_song_kw.php，
  *   level=standard/exhigh/lossless），timeout cap 6s 不阻塞竞速；
@@ -163,9 +168,8 @@
 
 const axios = require("axios");
 
-// 后端代理基础地址
-const BASE_URL = "http://ws.suol.cc/api/wy/wy_php.php/";
-const SERVER = BASE_URL;
+// v0.3.5：原中转 ws.suol.cc 解析被撤已死，BASE_URL/SERVER
+// 及全部死腿摘除，全走官方直连。
 
 // 网易云官方直连（搜索用，不登录也能搜）
 const NETEASE_API = "https://music.163.com";
@@ -308,39 +312,21 @@ async function fillArtworkFromDetail(songs) {
   const missing = songs.filter((s) => !s.artwork && s._songId);
   if (!missing.length) return songs;
   const ids = missing.map((s) => s._songId).join(",");
-  // 主路：中转 song/detail 批量补
-  try {
-    const response = await axios.get(SERVER + "song/detail", {
-      params: { ids },
-      timeout: 10000,
-    });
-    const map = {};
-    for (const d of response.data?.songs || []) {
-      if (d.id != null && d.al?.picUrl) map[String(d.id)] = d.al.picUrl;
-    }
-    for (const s of missing) {
-      const url = map[String(s._songId)];
-      if (url) s.artwork = String(url).replace("http://", "https://");
-    }
-    if (!missing.some((s) => !s.artwork)) return songs;
-  } catch (e) {
-    // 中转失败，落到官方兜底
-  }
-  // 兜底：官方 api/song/detail（ids=[...]，返回 al.picUrl）
+  // v0.3.5：只走官方 api/song/detail（死中转主路摘除，
+  // 原串行先等中转超时才落官方，搜歌白等）
   try {
     const response = await axios.get(NETEASE_API + "/api/song/detail", {
       params: { ids: "[" + ids + "]" },
-      timeout: 8000,
+      timeout: 5000,
     });
     const map = {};
     for (const d of response.data?.songs || []) {
-      if (d.id != null && d.album?.picUrl) map[String(d.id)] = d.album.picUrl;
+      const pic = d.album?.picUrl || d.al?.picUrl;
+      if (d.id != null && pic) map[String(d.id)] = pic;
     }
-    for (const s of missing) {
-      if (!s.artwork) {
-        const url = map[String(s._songId)];
-        if (url) s.artwork = String(url).replace("http://", "https://");
-      }
+    for (const song of missing) {
+      const url = map[String(song._songId)];
+      if (url) song.artwork = String(url).replace("http://", "https://");
     }
   } catch (e) {
     // 补封面失败不阻塞搜索
@@ -458,22 +444,22 @@ function passesSizeFloor(size, durationSec) {
 }
 
 /**
- * 探针取文件总大小（T2）：先 HEAD（3s）读 Content-Length；HEAD 无长度时
- * 再 Range 探针（GET + Range: bytes=0-0，3s）读 Content-Range 总量；
+ * 探针取文件总大小（T2）：先 HEAD（1.5s）读 Content-Length；HEAD 无长度时
+ * 再 Range 探针（GET + Range: bytes=0-0，1.5s）读 Content-Range 总量；
  * 都探不到返回 0（调用方 fail-open，不阻塞播放）。
  * @param {string} url 直链
  * @returns {Promise<number>} 文件总大小（字节），探不到返回 0
  */
 async function probeAudioSize(url) {
   try {
-    const res = await axios.head(url, { timeout: 3000, maxRedirects: 5 });
+    const res = await axios.head(url, { timeout: 1500, maxRedirects: 5 });
     const len = Number(res.headers && res.headers["content-length"]);
     if (len && len > 0) return len;
   } catch (e) {}
   try {
     const res = await axios.get(url, {
       headers: { Range: "bytes=0-0" },
-      timeout: 3000,
+      timeout: 1500,
       maxRedirects: 5,
     });
     const cr = res.headers && res.headers["content-range"];
@@ -616,7 +602,7 @@ async function resolveHaitangUrl(song, quality, headers) {
     if (/encrypt|加密/.test(String(data.quality || "").toLowerCase())) return null;
 
     // 验大小 fail-closed：优先响应 size 与时长折算，<0.5×期望判试听；
-    // size 缺失则 HEAD 探长度（timeout 3000），探不到返回 null。
+    // size 缺失则 HEAD 探长度（timeout 1500），探不到返回 null。
     const songDur = Number(song.duration) || 0;
     const respDur = parseHaitangDuration(data.duration);
     // 响应时长明显短于歌曲时长 = 只给了试听片段
@@ -626,7 +612,7 @@ async function resolveHaitangUrl(song, quality, headers) {
     let size = parseHaitangSize(data.size);
     if (!size) {
       try {
-        const head = await axios.head(url, { timeout: 3000, maxRedirects: 5, headers });
+        const head = await axios.head(url, { timeout: 1500, maxRedirects: 5, headers });
         size = Number(head.headers && head.headers["content-length"]) || 0;
       } catch (e) {
         return null;
@@ -924,7 +910,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.3.4",
+  version: "0.3.5",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
@@ -994,25 +980,7 @@ module.exports = {
         } catch (e) {}
         return null;
       })();
-      const relayP = (async () => {
-        try {
-          const response = await axios.get(SERVER + "cloudsearch", {
-            params: { keywords: keyword, type: 100, limit, offset },
-            timeout: 8000,
-          });
-          if (response.data && response.data.code === 200) {
-            const result = response.data.result || {};
-            const artists = result.artists || [];
-            const totalCount = result.artistCount || 0;
-            return {
-              isEnd: pageNo * limit >= totalCount || !artists.length,
-              data: artists.map(formatArtist),
-            };
-          }
-        } catch (e) {}
-        return null;
-      })();
-      const won = await raceFirstWithData([officialP, relayP]);
+      const won = await raceFirstWithData([officialP]);
       return won || { isEnd: true, data: [] };
     }
     // v0.0.15：专辑 / 歌单搜索——官方直连，失败走中转兜底
@@ -1045,17 +1013,7 @@ module.exports = {
         } catch (e) {}
         return null;
       })();
-      const relayP = (async () => {
-        try {
-          const response = await axios.get(SERVER + "cloudsearch", {
-            params: { keywords: keyword, type, limit, offset },
-            timeout: 8000,
-          });
-          return tryParse(response.data);
-        } catch (e) {}
-        return null;
-      })();
-      const won = await raceFirstWithData([officialP, relayP]);
+      const won = await raceFirstWithData([officialP]);
       return won || { isEnd: true, data: [] };
     }
     if (searchType !== "music") {
@@ -1123,27 +1081,7 @@ module.exports = {
       } catch (e) {}
       return null;
     })();
-    const relayP = (async () => {
-      try {
-        const response = await axios.get(SERVER + "cloudsearch", {
-          params: { keywords: keyword, type: 1, limit, offset },
-          timeout: 8000,
-        });
-        if (!response.data || response.data.code !== 200) return null;
-        const result = response.data.result || {};
-        const songs = result.songs || [];
-        const totalCount = result.songCount || 0;
-        const formatted = songs.map(formatSong);
-        await fillArtworkFromDetail(formatted);
-        return {
-          isEnd: pageNo * limit >= totalCount,
-          data: rankOriginalsFirst(formatted, keyword),
-        };
-      } catch (e) {
-        return null;
-      }
-    })();
-    const won = await raceFirstWithData([officialP, officialPcP, relayP]);
+    const won = await raceFirstWithData([officialP, officialPcP]);
     return won || { isEnd: true, data: [] };
   },
 
@@ -1241,28 +1179,9 @@ module.exports = {
             translation: response.data.tlyric?.lyric || "",
           };
         }
-        // 官方回 200 但无歌词（纯音乐/未收录），再试中转
       }
     } catch (e) {
-      // 官方失败，落到中转兜底
-    }
-    // 兜底：中转 lyric（429 冷却期内跳过）
-    if (!legCooling("relay")) {
-      try {
-        const response = await axios.get(SERVER + "lyric", {
-          params: { id: songId },
-          timeout: 8000,
-        });
-        if (response.data && response.data.code === 200) {
-          return {
-            rawLrc: response.data.lrc?.lyric || "",
-            translation: response.data.tlyric?.lyric || "",
-          };
-        }
-      } catch (e) {
-        if (httpStatusOf(e) === 429) coolLeg("relay");
-        // 兜底也失败，返回空歌词，不抛错
-      }
+      // 官方失败返回空歌词
     }
     return { rawLrc: "" };
   },
@@ -1348,16 +1267,6 @@ module.exports = {
       duration: Math.floor(((detail.dt || detail.duration) || 0) / 1000) || song.duration,
     });
     try {
-      const response = await axios.get(SERVER + "song/detail", {
-        params: { ids: songId },
-        timeout: 10000,
-      });
-      const detail = (response.data?.songs || [])[0];
-      if (detail) return build(detail);
-    } catch (e) {
-      // 中转失败，落到官方兜底
-    }
-    try {
       const response = await axios.get(NETEASE_API + "/api/song/detail", {
         params: { ids: "[" + songId + "]" },
         timeout: 8000,
@@ -1431,19 +1340,6 @@ module.exports = {
     } catch (e) {
       // 官方失败，落到中转兜底
     }
-    if (!songs) {
-      try {
-        const response = await axios.get(SERVER + "artist/top/song", {
-          params: { id: artistId },
-          timeout: 8000,
-        });
-        if (response.data && response.data.code === 200) {
-          songs = (response.data.songs || []).map(formatSong);
-        }
-      } catch (e) {
-        // 兜底也失败，返回空
-      }
-    }
     if (!songs) return { isEnd: true, data: [] };
     const start = (pageNo - 1) * limit;
     return {
@@ -1489,37 +1385,6 @@ module.exports = {
     } catch (e) {
       // 官方失败，落到中转回查兜底
     }
-    // 兜底：中转 cloudsearch type=100 按名字回查（取第一条）
-    const name = artistItem.name || artistItem.title || "";
-    if (name) {
-      try {
-        const response = await axios.get(SERVER + "cloudsearch", {
-          params: { keywords: name, type: 100, limit: 5, offset: 0 },
-          timeout: 8000,
-        });
-        const artists = (response.data?.result?.artists) || [];
-        const a = artists[0];
-        if (a) {
-          const pic = (a.picUrl || artistItem.avatar || artistItem.artwork || "").replace("http://", "https://");
-          return {
-            id: String(a.id || artistId),
-            platform: "风誰·网易云",
-            name: a.name || name,
-            title: a.name || name,
-            avatar: pic,
-            artwork: pic,
-            description:
-              (a.musicSize ? a.musicSize + " 首歌曲" : "") +
-              (a.albumSize ? " · " + a.albumSize + " 张专辑" : "") ||
-              artistItem.description || "",
-            musicList: [],
-            _artistId: String(a.id || artistId),
-          };
-        }
-      } catch (e) {
-        // 兜底也失败，返回原对象
-      }
-    }
     return artistItem;
   },
 
@@ -1563,69 +1428,58 @@ module.exports = {
       description: detail.description || "",
     });
 
-    // 主路：官方 api/playlist/detail（元信息 + 前 200 首）
-    let official = null;
-    if (pageNo === 1) {
-      try {
-        const response = await axios.get(NETEASE_API + "/api/playlist/detail", {
-          params: { id: sheetId },
-          timeout: 8000,
-        });
-        const detail = response.data?.result;
-        if (detail && Array.isArray(detail.tracks) && detail.tracks.length) {
-          const total = Number(detail.trackCount) || detail.tracks.length;
-          official = {
-            isEnd: total <= detail.tracks.length,
-            musicList: detail.tracks.map(mapTrack),
-            sheetItem: sheetItemOf(detail),
-          };
-          // 官方已给全（榜单/中小歌单），直接返回，不再碰中转
-          if (official.isEnd) return official;
-          // 大歌单官方只给前 200 首：落到中转补全，失败再用官方
-        }
-      } catch (e) {
-        // 官方失败，落到中转兜底
-      }
-    }
-
-    // 兜底/补全：中转 playlist/track/all 分页拉取
+    // v0.3.5：只走官方——api/playlist/detail 给元信息 + 前 200
+    // 首 + 全部 trackIds；大歌单/翻页按 trackIds 切片后
+    // song/detail 批量补（每批 100），不再等死中转补全。
     try {
-      const response = await axios.get(SERVER + "playlist/track/all", {
-        params: { id: sheetId, limit, offset },
-        timeout: 10000,
+      const response = await axios.get(NETEASE_API + "/api/playlist/detail", {
+        params: { id: sheetId },
+        timeout: 8000,
       });
-      if (response.data && response.data.code === 200) {
-        const songs = response.data.songs || [];
-        if (songs.length) {
-          const result = {
-            isEnd: songs.length < limit,
-            musicList: songs.map(mapTrack),
-          };
-          if (pageNo === 1) {
-            // 元信息优先用官方已拿到的，没有再问中转 playlist/detail
-            if (official && official.sheetItem) {
-              result.sheetItem = official.sheetItem;
-            } else {
-              try {
-                const detailResp = await axios.get(SERVER + "playlist/detail", {
-                  params: { id: sheetId },
-                  timeout: 8000,
-                });
-                const detail = detailResp.data?.playlist;
-                if (detail) result.sheetItem = sheetItemOf(detail);
-              } catch (e) {
-                // 元信息失败不影响主流程
-              }
-            }
+      const detail = response.data?.result;
+      if (!detail) return { isEnd: true, musicList: [] };
+      const total = Number(detail.trackCount) || (detail.tracks || []).length;
+      const trackIds = Array.isArray(detail.trackIds)
+        ? detail.trackIds.map((t) => String(t.id || t)).filter(Boolean)
+        : [];
+      const pageIds = trackIds.slice(offset, offset + limit);
+      let musicList = [];
+      if (pageNo === 1 && Array.isArray(detail.tracks) && detail.tracks.length) {
+        musicList = detail.tracks.slice(0, limit).map(mapTrack);
+        if (total > musicList.length && pageIds.length > musicList.length) {
+          const restIds = pageIds.slice(musicList.length);
+          for (let i = 0; i < restIds.length; i += 100) {
+            const batch = restIds.slice(i, i + 100);
+            try {
+              const r = await axios.get(NETEASE_API + "/api/song/detail", {
+                params: { ids: "[" + batch.join(",") + "]" },
+                timeout: 8000,
+              });
+              musicList.push(...(r.data?.songs || []).map(mapTrack));
+            } catch (e) { break; }
           }
-          return result;
+        }
+      } else if (pageIds.length) {
+        for (let i = 0; i < pageIds.length; i += 100) {
+          const batch = pageIds.slice(i, i + 100);
+          try {
+            const r = await axios.get(NETEASE_API + "/api/song/detail", {
+              params: { ids: "[" + batch.join(",") + "]" },
+              timeout: 8000,
+            });
+            musicList.push(...(r.data?.songs || []).map(mapTrack));
+          } catch (e) { break; }
         }
       }
+      const result = {
+        isEnd: offset + musicList.length >= total || musicList.length < limit,
+        musicList,
+      };
+      if (pageNo === 1) result.sheetItem = sheetItemOf(detail);
+      return result;
     } catch (e) {
-      // 中转失败，落到官方结果
+      return { isEnd: true, musicList: [] };
     }
-    if (official) return official;
-    return { isEnd: true, musicList: [] };
   },
 
   /**
@@ -1877,50 +1731,35 @@ module.exports = {
       _songId: String(s.id),
     });
 
-    const allSongs = [];
-    let offset = 0;
-    const limit = 500;
-
-    // 主路：中转分页拉取
-    try {
-      while (true) {
-        const response = await axios.get(SERVER + "playlist/track/all", {
-          params: { id: sheetId, limit, offset },
-          timeout: 10000,
-        });
-        if (!response.data || response.data.code !== 200) {
-          break;
-        }
-        const songs = response.data.songs || [];
-        if (!songs.length) {
-          break;
-        }
-        allSongs.push(...songs.map(mapTrack));
-        // 一页没拉满 = 已经到底
-        if (songs.length < limit) {
-          break;
-        }
-        offset += limit;
-        // 兜底：超过 2 万首强制截断
-        if (offset > 20000) {
-          break;
-        }
-      }
-    } catch (e) {
-      // 中转失败，落到官方兜底
-    }
-    if (allSongs.length) {
-      return allSongs;
-    }
-
-    // 兜底：官方 api/playlist/detail（result.tracks，前 200 首）
+    // v0.3.5：只走官方——playlist/detail 给 trackIds 全量，
+    // song/detail 每批 100 补齐（上限 20000 首防卡死）
     try {
       const response = await axios.get(NETEASE_API + "/api/playlist/detail", {
         params: { id: sheetId },
         timeout: 8000,
       });
-      const tracks = response.data?.result?.tracks || [];
-      return tracks.map(mapTrack);
+      const detail = response.data?.result;
+      if (!detail) return [];
+      const tracks = Array.isArray(detail.tracks) ? detail.tracks : [];
+      const trackIds = Array.isArray(detail.trackIds)
+        ? detail.trackIds.map((t) => String(t.id || t)).filter(Boolean).slice(0, 20000)
+        : [];
+      if (!trackIds.length || trackIds.length <= tracks.length) {
+        return tracks.map(mapTrack);
+      }
+      const allSongs = tracks.map(mapTrack);
+      const restIds = trackIds.slice(tracks.length);
+      for (let i = 0; i < restIds.length; i += 100) {
+        const batch = restIds.slice(i, i + 100);
+        try {
+          const r = await axios.get(NETEASE_API + "/api/song/detail", {
+            params: { ids: "[" + batch.join(",") + "]" },
+            timeout: 8000,
+          });
+          allSongs.push(...(r.data?.songs || []).map(mapTrack));
+        } catch (e) { break; }
+      }
+      return allSongs;
     } catch (e) {
       return [];
     }
@@ -1962,17 +1801,6 @@ module.exports = {
       _songId: String(detail.id || songId),
     });
 
-    // 主路：中转 song/detail
-    try {
-      const response = await axios.get(SERVER + "song/detail", {
-        params: { ids: songId },
-        timeout: 10000,
-      });
-      const detail = (response.data?.songs || [])[0];
-      if (detail) return build(detail);
-    } catch (e) {
-      // 中转失败，落到官方兜底
-    }
     // 兜底：官方 api/song/detail
     try {
       const response = await axios.get(NETEASE_API + "/api/song/detail", {

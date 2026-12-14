@@ -1,5 +1,5 @@
 /**
- * kw.js — 风誰·酷我 插件（风誰制作 · 二开专用版 v0.4.1）
+ * kw.js — 风誰·酷我 插件（风誰制作 · 二开专用版 v0.4.2）
  * ------------------------------------------------------------------
  * 风誰制作，仅供个人使用。
  * 本插件是在 Z·酷我原版（wenshao 原作，Super Z 反编译）基础上
@@ -36,6 +36,18 @@
  *      （type=convert_url_with_sign，服务端签名），
  *      带试听门禁（回包 duration 与已知时长不匹配即丢弃）。
  * ------------------------------------------------------------------
+ * v0.4.2 改动（2026-12-14，小更新，升第三位；提速全做）：
+ *   1. 封面补全摘死腿：fillKwSongCovers 不再打已死的
+ *      ws.suol.cc FreeAPI（搜歌为死域名陪跑 0.2–2.5 秒），
+ *      改同页同名同歌手借封面（同步、零请求）；归一化补
+ *      web_artistpic_short 歌手图兜底。播放时 getMusicInfo
+ *      走官方 r.s 回查补封面，不再打死中转（原 25 秒超时）。
+ *   2. 搜歌摘 FreeAPI 竞速腿，只走官方 r.s；搜歌时后台
+ *      预热海棠建连（60 秒内只热一次），点播走热连接。
+ *   3. 起播改竞速：海棠 0ms + mobi.s 700ms hedge 并行，
+ *      谁先验过整首谁赢；两腿试听门禁原样保留。
+ *   4. HEAD 验大小超时 3s→1.5s（重试保留，fail-closed
+ *      不变）；歌词摘 FreeAPI 死兜底，只走官方 mlyric。
  * v0.4.1 改动（2026-12-14，小更新，升第三位；中转解析被撤补腿）：
  *   1. 播放第一层 FreeAPI /song/{id}/url（ws.suol.cc 解析被撤、
  *      主腿已死）换海棠 musicapi.haitangw.net/music/kw.php
@@ -223,10 +235,8 @@ const axios = require("axios");
 const he = require("he");
 
 
-// 后端代理基础地址
-const BASE_URL = "https://ws.suol.cc/freeapi/upstream/kuwo/api";
-
-const API = BASE_URL;
+// v0.4.2：原 FreeAPI 中转 ws.suol.cc 解析被撤已死，BASE_URL
+// 及全部死腿摘除（搜歌/封面/歌词/详情改走官方接口）。
 
 
 // v0.3.0：酷我官方搜索接口（多类型搜索 / 专辑 / 歌手）。
@@ -324,6 +334,23 @@ const KW_HAITANG_LEVEL = {
   high: "exhigh",
   super: "exhigh",
 };
+
+// v0.4.2：海棠预热——搜歌时后台轻打一次建连（冷启动约 0.9 秒
+// 挪到搜歌阶段，点播走热连接约 0.3 秒）；60 秒内只热一次，
+// 失败静默，429 时靠冷却时间戳自然限频，不阻塞搜索结果。
+let kwHaitangWarmAt = 0;
+function prewarmKwHaitang(firstSong) {
+  const now = Date.now();
+  if (now - kwHaitangWarmAt < 60000) return;
+  kwHaitangWarmAt = now;
+  const id = firstSong ? kwNumericId(firstSong.id || "") : "";
+  axios
+    .get(KW_HAITANG, {
+      params: { id: id || "228908", type: "json", level: "standard" },
+      timeout: 6000,
+    })
+    .catch(() => {});
+}
 
 
 /**
@@ -704,46 +731,33 @@ async function fetchKwBangSongs(bangId, pageNo, pageSize) {
 
 
 /**
- * 批量补榜单歌曲封面：ksong.s 不给封面，专辑封面地址无法从
- * albumid 推导，逐首调 FreeAPI /song/{id} 详情取 cover_url
- * （并发 10，单首失败留空，不阻塞整页）。
- * v0.3.3：加 3 秒总时限——FreeAPI /song 单次约 2 秒、并发多了排队
- * 更慢，补封面不能拖住整页搜索；时限到即返回，已补上的封面保留，
- * 没补上的留空（播放时 getMusicInfo 会补），不阻塞搜索结果。
- * @param {Array} songs 榜单歌曲列表（原地补 artwork/duration）
+ * v0.4.2：同页借封面（同步、零请求）。原实现逐首打 FreeAPI
+ * /song/{id} 补封面，中转 ws.suol.cc 解析被撤后每首等代理
+ * 隧道失败 1.1–2.5 秒、补到的封面是零，搜歌慢一半是为死
+ * 域名陪跑。现只在同一页结果里找同歌名+同歌手（去掉
+ * Live/Remix 等版本标记后标题相同）的另一版本借封面；
+ * 仍缺的留空，播放时 getMusicInfo 走官方 r.s 回查补。
+ * @param {Array} songs 同一页歌曲列表（原地补 artwork）
  */
-async function fillKwSongCovers(songs) {
-  const CONC = 10;
-  const DEADLINE_MS = 3000;
-  const deadline = Date.now() + DEADLINE_MS;
-  let idx = 0;
-  async function worker() {
-    while (idx < songs.length) {
-      if (Date.now() >= deadline) break;
-      const s = songs[idx++];
-      try {
-        const r = await axios.get(
-          API + "/song/" + encodeURIComponent(s.id),
-          { timeout: 10000 }
-        );
-        const d = r.data && r.data.data;
-        // v0.3.0：走 upgradeKwCover（800 尺寸 + kwcdn 坏证书域名修正）
-        if (d && d.cover_url) s.artwork = upgradeKwCover(d.cover_url);
-        if (!s.duration && d && d.duration_s) {
-          s.duration = Math.floor(Number(d.duration_s) || 0);
-        }
-      } catch (e) {
-        // 单首失败留空
-      }
-    }
+function fillKwSongCovers(songs) {
+  if (!songs || !songs.length) return songs;
+  const strip = (t) =>
+    String(t || "")
+      .toLowerCase()
+      .replace(/[（(][^）)]*[）)]/g, "")
+      .replace(/\s+/g, "")
+      .trim();
+  const withCover = songs.filter((x) => x.artwork);
+  if (!withCover.length) return songs;
+  for (const song of songs) {
+    if (song.artwork) continue;
+    const key = strip(song.title) + "||" + String(song.artist || "").toLowerCase();
+    const donor = withCover.find(
+      (c) => strip(c.title) + "||" + String(c.artist || "").toLowerCase() === key
+    );
+    if (donor) song.artwork = donor.artwork;
   }
-  // 总时限兜底：即使有请求在途，时限到也返回，不等慢请求
-  await Promise.race([
-    Promise.all(
-      Array.from({ length: Math.min(CONC, songs.length) }, () => worker())
-    ),
-    new Promise((resolve) => setTimeout(resolve, DEADLINE_MS)),
-  ]);
+  return songs;
 }
 
 
@@ -817,10 +831,15 @@ function normalizeKwRsSong(raw) {
     .decode(String(raw.ARTIST || raw.artist || ""))
     .trim();
   const album = he.decode(String(raw.ALBUM || raw.album || "")).trim();
-  const artwork = kwCoverFromShort(
-    raw.web_albumpic_short || raw.PICPATH || "",
-    "albumcover"
-  );
+  // v0.4.2：封面字段补齐——专辑图优先，无专辑（albumid=0）
+  // 的歌用歌手图 web_artistpic_short 兜底，总比空封面强
+  const artwork =
+    kwCoverFromShort(
+      raw.web_albumpic_short || raw.PICPATH || raw.hts_PICPATH || "",
+      "albumcover"
+    ) ||
+    kwCoverFromShort(raw.web_artistpic_short || "", "starheads") ||
+    upgradeKwCover(raw.hts_img || raw.img || raw.pic || "");
   const out = {
     id,
     platform: "风誰·酷我",
@@ -908,42 +927,6 @@ function normalizeKwRsArtist(raw) {
   };
 }
 
-
-/**
- * 并行抢答（v0.3.3 提速）：多个搜索候选并行跑，第一个带数据的胜出；
- * 都没数据时取第一个成功（哪怕空）的结果；全失败返回 null。
- * 每个候选是返回“已格式化结果对象 | null”的 promise；失败或空都算 null。
- * @param {Array<Promise<object|null>>} candidates
- * @returns {Promise<object|null>}
- */
-function raceFirstWithData(candidates) {
-  return new Promise((resolve) => {
-    if (!candidates || !candidates.length) return resolve(null);
-    let pending = candidates.length;
-    let firstEmpty = undefined;
-    let done = false;
-    candidates.forEach((p) => {
-      Promise.resolve(p).then(
-        (v) => {
-          if (done) return;
-          if (v && Array.isArray(v.data) && v.data.length) {
-            done = true;
-            resolve(v);
-          } else {
-            if (firstEmpty === undefined) firstEmpty = v || null;
-            pending -= 1;
-            if (pending === 0) resolve(firstEmpty === undefined ? null : firstEmpty);
-          }
-        },
-        () => {
-          if (done) return;
-          pending -= 1;
-          if (pending === 0) resolve(firstEmpty === undefined ? null : firstEmpty);
-        }
-      );
-    });
-  });
-}
 
 /**
  * v0.3.0：调 search.kuwo.cn/r.s。https 不通再试 http；
@@ -1582,7 +1565,7 @@ async function fetchKwCommentsClassic(sid, pageNo) {
  * 门禁同款 0.5× 阈值。
  * v0.3.5：改 fail-closed（2026-12-11《发如雪》残留漏网 1/87）——0.3.4
  * 的 HEAD 失败/无长度时放行，让 HEAD 没跑通的试听漏过去了；现在 HEAD
- * 重试一次（超时放宽到 3 秒），两次都探不到长度时当试听处理（第一层作
+ * 重试一次（v0.4.2 超时收紧到 1.5 秒），两次都探不到长度时当试听处理（第一层作
  * 失败、落 mobi.s），不再放行未经验证的 URL。
  * @param {string} url 第一层返回的播放链接（v0.4.1 起海棠）
  * @param {number} durationSec 已知时长（秒），0 表示未知
@@ -1592,7 +1575,7 @@ async function isKwTrialUrl(url, durationSec) {
   let len = 0;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const resp = await axios.head(url, { timeout: 3000, maxRedirects: 5 });
+      const resp = await axios.head(url, { timeout: 1500, maxRedirects: 5 });
       len = Number(resp.headers && resp.headers["content-length"]) || 0;
       if (len) break; // 拿到长度，跳出重试
     } catch (e) {
@@ -1705,7 +1688,7 @@ async function fetchKwMobiUrl(song, quality) {
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.4.1",
+  version: "0.4.2",
 
   primaryKey: ["id"],
 
@@ -1738,63 +1721,31 @@ module.exports = {
     const pn = pageNo - 1;
 
     if (t === "music") {
-      // v0.3.3：主路 r.s 与回退 FreeAPI /search 并行抢，谁先带数据用谁；
-      // FreeAPI 超时 20s→8s；封面补全、排序、格式化逻辑不变
-      const rsP = (async () => {
-        try {
-          const body = await fetchKwRs({
-            all: keyword,
-            ft: "music",
-            pn,
-            rn: KW_RS_PAGE_SIZE,
-          });
-          const list = body && Array.isArray(body.abslist) ? body.abslist : null;
-          if (list) {
-            const total = Number(body.TOTAL || 0) || 0;
-            const songs = list.map(normalizeKwRsSong).filter(Boolean);
-            // r.s 封面一般都有，缺的再走详情接口补（老逻辑）
-            const noCover = songs.filter((s) => !s.artwork);
-            if (noCover.length) {
-              await fillKwSongCovers(noCover);
-            }
-            return {
-              isEnd:
-                total > 0
-                  ? pageNo * KW_RS_PAGE_SIZE >= total
-                  : songs.length < KW_RS_PAGE_SIZE,
-              data: songs,
-            };
-          }
-        } catch (e) {}
-        return null;
-      })();
-      const freeApiP = (async () => {
-        try {
-          const response = await axios.get(API + "/search", {
-            params: { msg: keyword, num: 20 },
-            timeout: 8000,
-          });
-          const body = response.data;
-          if (
-            !body ||
-            !body.ok ||
-            !body.data ||
-            !Array.isArray(body.data.items)
-          ) {
-            return null;
-          }
-          const songs = body.data.items.map(normalizeSong);
-          const noCover = songs.filter((s) => !s.artwork);
-          if (noCover.length) {
-            await fillKwSongCovers(noCover);
-          }
-          return { isEnd: true, data: songs };
-        } catch (e) {
-          return null;
+      // v0.4.2：只走官方 r.s（FreeAPI 竞速腿已死摘除，不再陪跑）；
+      // 封面同页借图同步完成；搜歌后台预热海棠建连
+      try {
+        const body = await fetchKwRs({
+          all: keyword,
+          ft: "music",
+          pn,
+          rn: KW_RS_PAGE_SIZE,
+        });
+        const list = body && Array.isArray(body.abslist) ? body.abslist : null;
+        if (list) {
+          const total = Number(body.TOTAL || 0) || 0;
+          const songs = list.map(normalizeKwRsSong).filter(Boolean);
+          fillKwSongCovers(songs);
+          prewarmKwHaitang(songs[0]);
+          return {
+            isEnd:
+              total > 0
+                ? pageNo * KW_RS_PAGE_SIZE >= total
+                : songs.length < KW_RS_PAGE_SIZE,
+            data: songs,
+          };
         }
-      })();
-      const won = await raceFirstWithData([rsP, freeApiP]);
-      return won || { isEnd: true, data: [] };
+      } catch (e) {}
+      return { isEnd: true, data: [] };
     }
 
     if (t === "album") {
@@ -1879,39 +1830,65 @@ module.exports = {
    * @returns {{url: string, headers: object}}
    */
   async getMediaSource(song, quality) {
-    // 第一层：海棠（v0.4.1，中转解析被撤后替 FreeAPI /url；
-    // 失败不抛错，静默走第二层）。原 FreeAPI 的先验 /song/{id}
-    // 一并去掉——海棠 code≠200/无 url 已能判失败，少一跳。
-    const haitangUrl = await fetchKwHaitangUrl(song, quality);
-    if (haitangUrl) {
-      // v0.3.4/v0.3.5：第一层试听门禁原样保留——HEAD 验大小
-      // fail-closed，判试听或探不到长度则当本层失败、静默落
-      // 第二层 mobi.s，不直接返回未验证的 URL
-      const trial = await isKwTrialUrl(haitangUrl, song.duration);
-      if (!trial) {
-        return {
-          url: haitangUrl,
-          headers: {
-            "User-Agent": UA,
-            Referer: "http://www.kuwo.cn/",
-          },
-        };
-      }
-    }
-
-    // 第二层：mobi.s 官方直连兜底（v0.3.1），试听门禁在内；
-    // v0.3.2：两层都拿不到改抛错——统一四插件行为，按官方协议来，
-    // 好让 App 降档重试；0.3.1 的“返回 null”撤销（见 skill 审计结论）。
-    const mobiUrl = await fetchKwMobiUrl(song, quality);
-    if (mobiUrl) {
+    // v0.4.2 改竞速：海棠 0ms 立即开火，mobi.s 700ms hedge
+    // 并行（与 QQ 同款），谁先验过整首谁赢，海棠慢/挂不用
+    // 串行等满。两腿试听门禁原样保留：海棠 HEAD 验大小
+    // fail-closed，mobi.s duration 门禁在 fetchKwMobiUrl 内。
+    const haitangLeg = (async () => {
+      const url = await fetchKwHaitangUrl(song, quality);
+      if (!url) return null;
+      const trial = await isKwTrialUrl(url, song.duration);
+      if (trial) return null;
       return {
-        url: mobiUrl,
-        headers: {
-          "User-Agent": KW_MOBI_UA,
-          Referer: "http://www.kuwo.cn/",
-        },
+        url,
+        headers: { "User-Agent": UA, Referer: "http://www.kuwo.cn/" },
       };
-    }
+    })().catch(() => null);
+    let hedgeTimer = null;
+    const mobiLeg = new Promise((resolve) => {
+      hedgeTimer = setTimeout(async () => {
+        try {
+          const url = await fetchKwMobiUrl(song, quality);
+          resolve(
+            url
+              ? {
+                  url,
+                  headers: {
+                    "User-Agent": KW_MOBI_UA,
+                    Referer: "http://www.kuwo.cn/",
+                  },
+                }
+              : null
+          );
+        } catch (e) {
+          resolve(null);
+        }
+      }, 700);
+    });
+    const winner = await new Promise((resolve) => {
+      let pending = 2;
+      let done = false;
+      const timer = setTimeout(() => {
+        if (!done) { done = true; resolve(null); }
+      }, 12000);
+      [haitangLeg, mobiLeg].forEach((leg) =>
+        leg.then((v) => {
+          if (done) return;
+          if (v && v.url) {
+            done = true;
+            clearTimeout(timer);
+            resolve(v);
+          } else if (--pending === 0) {
+            done = true;
+            clearTimeout(timer);
+            resolve(null);
+          }
+        })
+      );
+    });
+    if (hedgeTimer) clearTimeout(hedgeTimer);
+    if (winner) return winner;
+    // v0.3.2：两腿都拿不到抛错，好让 App 降档重试
     throw new Error("获取播放链接失败");
   },
 
@@ -1922,6 +1899,7 @@ module.exports = {
    * @returns {{rawLrc: string, translation: string} | null}
    */
   async getLyric(song) {
+    // v0.4.2：只走官方 mlyric（FreeAPI 死兜底摘除，不再等 15 秒）
     const rid = kwNumericId(song && song.id);
     if (rid) {
       const official = await fetchKwOfficialLyric(rid);
@@ -1932,22 +1910,7 @@ module.exports = {
         };
       }
     }
-    try {
-      const response = await axios.get(
-        API + "/song/" + encodeURIComponent(song.id) + "/lrc",
-        { timeout: 15000 }
-      );
-      const body = response.data;
-      if (!body || !body.ok || !body.data || !body.data.lrc) {
-        return null;
-      }
-      const rawLrc = body.data.lrc;
-      // 中转 LRC 自带交错翻译行，抽出来当 translation（与网易云/
-      // 酷狗/QQ 同款返回结构）；抽不到时 translation 为空串。
-      return { rawLrc, translation: extractKwTranslation(rawLrc) };
-    } catch (e) {
-      return null;
-    }
+    return null;
   },
 
 
@@ -1957,45 +1920,47 @@ module.exports = {
    * @returns {object | null}
    */
   async getMusicInfo(song) {
+    // v0.4.2：原走已死 FreeAPI /song/{id}（25 秒超时堵播放页），
+    // 改官方 r.s 按歌名回查同 id 补封面/专辑/时长；已有封面
+    // 直接回填不发请求。永不抛错，失败回已有封面。
+    const fallback = { artwork: (song && song.artwork) || "" };
     try {
-      const response = await axios.get(
-        API + "/song/" + encodeURIComponent(song.id),
-        { timeout: 25000 }
-      );
-
-      const body = response.data;
-
-      if (!body || !body.ok || !body.data) {
-        // v0.3.2：失败时返回已有封面作回落（与 QQ 同款），不再直接
-        // return null；getMusicInfo 永不抛错，免得堵住播放。
-        return { artwork: song.artwork || "" };
+      if (song && song.artwork && song.duration) {
+        return {
+          id: String(song.id || ""),
+          platform: "风誰·酷我",
+          title: song.title || "未知歌曲",
+          artist: song.artist || "未知歌手",
+          album: song.album || "",
+          artwork: upgradeKwCover(song.artwork),
+          duration: Math.floor(Number(song.duration) || 0),
+        };
       }
-
-      const data = body.data;
-
+      const title = String((song && song.title) || "").trim();
+      if (!title) return fallback;
+      const body = await fetchKwRs({
+        all: title,
+        ft: "music",
+        pn: 0,
+        rn: KW_RS_PAGE_SIZE,
+      });
+      const list = body && Array.isArray(body.abslist) ? body.abslist : [];
+      const songs = list.map(normalizeKwRsSong).filter(Boolean);
+      fillKwSongCovers(songs);
+      const hit =
+        songs.find((x) => String(x.id) === String(song.id)) || songs[0];
+      if (!hit) return fallback;
       return {
-        id: String(data.id || song.id),
-
+        id: String(song.id || hit.id),
         platform: "风誰·酷我",
-
-        title: data.song_name || song.title || "未知歌曲",
-
-        artist: data.singers || song.artist || "未知歌手",
-
-        album: data.album || "",
-
-        // v0.3.0：封面改写 800 尺寸（starheads/<n> 与
-        // albumcover/<n> → /800/），无匹配保留原 URL；
-        // v0.3.0+fix：cover_url 为空时回落到搜索结果自带封面
-        // （中转 /song/{id} 间歇不给 cover_url，实测 5 次里 1 次为空）
-        artwork: upgradeKwCover(data.cover_url || song.artwork || ""),
-
-        // v0.1.1：duration_s 已是秒，直接用秒
-        duration: Math.floor(Number(data.duration_s) || 0),
+        title: hit.title || song.title || "未知歌曲",
+        artist: hit.artist || song.artist || "未知歌手",
+        album: hit.album || song.album || "",
+        artwork: upgradeKwCover(hit.artwork || song.artwork || ""),
+        duration: hit.duration || Math.floor(Number(song.duration) || 0),
       };
     } catch (e) {
-      // v0.3.2：网络错 / HTTP 4xx 也永不抛错，只回已有封面。
-      return { artwork: (song && song.artwork) || "" };
+      return fallback;
     }
   },
 
