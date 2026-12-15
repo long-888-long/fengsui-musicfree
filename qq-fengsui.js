@@ -757,6 +757,20 @@ async function resolveQQMediaMid(songmid) {
   return mid;
 }
 
+// v0.8.7 自动版（同 wy 0.3.6）：播放腿连续真实失败计数。vkey 与
+// vkeys 两条快腿都连续失败 >=2（判定端点已死）时，74520 摘
+// 700ms hedge 立即开火；任一腿成功响应清零、自动加回 hedge；
+// 两腿提前都回空也立即触发 74520，不干等。只认真实失败：
+// vkeys 风控码 110001 / HTTP 400/404/5xx / 超时网络错，vkey
+// HTTP 400/404/5xx / 超时网络错。试听被拒、104003（VIP/IP
+// 正常无权限）、429 冷却不计数、不清零；健康时行为不变。
+let vkeyFailStreak = 0;
+let vkeysFailStreak = 0;
+function isLegDeathError(e) {
+  const st = httpStatusOf(e);
+  return st === 400 || st === 404 || st >= 500 || !st; // 无状态=超时/网络错
+}
+
 /**
  * QQ 官方 vkey 直连取播放地址（v0.7.6 新增）
  *
@@ -817,6 +831,7 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality) {
         timeout: 5000,
       }
     );
+    vkeyFailStreak = 0; // 端点活着（哪怕 104003 无权限），恢复 hedge
     const data =
       resp && resp.data && resp.data.req_0 && resp.data.req_0.data;
     const info = data && data.midurlinfo && data.midurlinfo[0];
@@ -834,6 +849,7 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality) {
     };
   } catch (e) {
     if (httpStatusOf(e) === 429) coolLeg("vkey");
+    else if (isLegDeathError(e)) vkeyFailStreak++;
     return null;
   }
 }
@@ -1833,7 +1849,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.8.6",
+  version: "0.8.7",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -1967,6 +1983,10 @@ module.exports = {
           );
           const body = response.data;
           const url = body && body.code === 0 && body.data && body.data.url;
+          // v0.8.7：风控码 110001 计真实失败；code 0 清零（哪怕
+          // 试听被拒）；其它业务码（无版权等）不计数不清零
+          if (body && body.code === 110001) vkeysFailStreak++;
+          else if (body && body.code === 0) vkeysFailStreak = 0;
           // code!==0 或无 url：不重试，直接靠其它腿
           if (!url || typeof url !== "string") return null;
           if (isTrialAudioUrl(url)) return null;
@@ -1999,6 +2019,7 @@ module.exports = {
         } catch (e) {
           // 429 限流冷却 60 秒；400 等业务错只打 1 次不重试
           if (httpStatusOf(e) === 429) coolLeg("vkeys");
+          else if (isLegDeathError(e)) vkeysFailStreak++;
           return null;
         }
       })();
@@ -2007,9 +2028,16 @@ module.exports = {
       // v0.7.0：74520 解析兜底——本平台拿不到链接时走 74520 解析同平台同首歌
       // （QQ 付费歌 320k 可解析；不填账号时静默跳过，直接报干净错误）
       // 已删：Meting（无 VIP 且在退化）、酷狗跨平台（74520 已覆盖同平台 VIP）
+      // v0.8.7 自动版：两条快腿都连续失败>=2 时 hedge=0 立即
+      // 开火；两腿提前都回空也立即触发，不干等 hedge 剩余时间
+      // （74520 本就会在 700ms 触发，不多打请求）。
       let hedgeTimer = null;
+      let dlFired = false;
       const dlLeg = new Promise((resolve) => {
-        hedgeTimer = setTimeout(async () => {
+        const fireDl = async () => {
+          if (dlFired) return;
+          dlFired = true;
+          if (hedgeTimer) clearTimeout(hedgeTimer);
           try {
             const trueMediaMid = await mediaMidPromise;
             const dl = await resolveDl74520Url("qqmusic", songmid, quality, {
@@ -2021,7 +2049,14 @@ module.exports = {
           } catch (e) {
             resolve(null);
           }
-        }, 700);
+        };
+        hedgeTimer = setTimeout(
+          fireDl,
+          vkeyFailStreak >= 2 && vkeysFailStreak >= 2 ? 0 : 700
+        );
+        Promise.all([vkeyLeg, vkeysLeg]).then(([a, b]) => {
+          if (!a && !b) fireDl();
+        });
       });
 
       // T1：第一条带有效 URL 的胜出；全局 deadline 12s

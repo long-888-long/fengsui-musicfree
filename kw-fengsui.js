@@ -1602,6 +1602,14 @@ async function isKwTrialUrl(url, durationSec) {
  * @param {string} quality 音质档位 super/high/standard/low
  * @returns {Promise<string|null>} 直链或 null（失败/加密格式）
  */
+// v0.4.3 自动版（同 wy 0.3.6）：海棠连续真实失败计数。>=2
+// 判定端点已死，mobi.s 摘 700ms hedge 立即开火；海棠任一次
+// 回 code 200 清零、自动加回 hedge；海棠提前回空也立即触发
+// mobi.s，不干等。只认业务码/HTTP 400/404/5xx 与超时网络错；
+// 试听被拒、加密 .mflac、429、无版权等不计数、不清零；
+// 健康时行为不变（本文件仍无 429 冷却机制，不新加）。
+let kwHaitangFailStreak = 0;
+
 async function fetchKwHaitangUrl(song, quality) {
   const id = kwNumericId(song.rid || song.musicrid || song.id || "");
   if (!id) return null;
@@ -1616,11 +1624,16 @@ async function fetchKwHaitangUrl(song, quality) {
       timeout: 6000,
     });
   } catch (e) {
-    return null; // 含 429：不重试，直接落 mobi.s
+    const st = e && e.response && e.response.status;
+    if (st === 400 || st === 404 || st >= 500 || !st) kwHaitangFailStreak++;
+    return null; // 含 429：不重试，直接落 mobi.s（429 不计数）
   }
   const body = resp.data || {};
   const url = body.data && body.data.url;
-  if (Number(body.code) !== 200 || typeof url !== "string" || !url) {
+  const code = Number(body.code);
+  if (code === 200) kwHaitangFailStreak = 0; // 端点活着，恢复 hedge
+  else if (code === 400 || code === 404 || code >= 500) kwHaitangFailStreak++;
+  if (code !== 200 || typeof url !== "string" || !url) {
     return null;
   }
   // 加密 .mflac 播不了（带 query 也算），跳过落 mobi.s
@@ -1688,7 +1701,7 @@ async function fetchKwMobiUrl(song, quality) {
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.4.2",
+  version: "0.4.3",
 
   primaryKey: ["id"],
 
@@ -1844,9 +1857,15 @@ module.exports = {
         headers: { "User-Agent": UA, Referer: "http://www.kuwo.cn/" },
       };
     })().catch(() => null);
+    // v0.4.3 自动版：海棠连续失败>=2 时 hedge=0 立即开火；
+    // 海棠提前回空也立即触发，不干等（不多打请求）。
     let hedgeTimer = null;
+    let mobiFired = false;
     const mobiLeg = new Promise((resolve) => {
-      hedgeTimer = setTimeout(async () => {
+      const fireMobi = async () => {
+        if (mobiFired) return;
+        mobiFired = true;
+        if (hedgeTimer) clearTimeout(hedgeTimer);
         try {
           const url = await fetchKwMobiUrl(song, quality);
           resolve(
@@ -1863,7 +1882,11 @@ module.exports = {
         } catch (e) {
           resolve(null);
         }
-      }, 700);
+      };
+      hedgeTimer = setTimeout(fireMobi, kwHaitangFailStreak >= 2 ? 0 : 700);
+      haitangLeg.then((v) => {
+        if (!v) fireMobi();
+      });
     });
     const winner = await new Promise((resolve) => {
       let pending = 2;

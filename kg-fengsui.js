@@ -1301,11 +1301,22 @@ async function fetchKgPrivilege(song, qualityKey) {
  * @param {string} quality 宿主音质档位
  * @returns {Promise<{url: string, headers: object, quality: string} | null>}
  */
+// v0.7.5 自动版（同 wy 0.3.6）：官方腿连续真实失败计数。>=2
+// 判定端点已死，74520 摘 700ms hedge 立即开火；官方任一次
+// 成功响应清零、自动加回 hedge；官方提前回空也立即触发
+// 74520，不干等。只认 HTTP 400/404/5xx / 超时网络错 / dfid
+// 注册失败；VIP 预检拒绝、status!=1（无版权等）、试听门禁、
+// 429 冷却不计数、不清零；健康时行为不变。
+let kgOfficialFailStreak = 0;
+
 async function fetchKgOfficialMedia(song, quality) {
   try {
     const tier = KG_OFFICIAL_QUALITY[quality] || KG_OFFICIAL_QUALITY.standard;
     const dfid = await ensureKgDfid();
-    if (!dfid) return null;
+    if (!dfid) {
+      kgOfficialFailStreak++;
+      return null;
+    }
 
     // 预检：请求档位不可免费获取（VIP/不存在）直接让路，不烧 v5 请求；
     // 预检本身失败不阻塞，改走 v5 直试，靠码率/时长门禁把关。
@@ -1337,6 +1348,7 @@ async function fetchKgOfficialMedia(song, quality) {
       encryptKey: true,
       timeout: 4000,
     });
+    kgOfficialFailStreak = 0; // 端点活着（哪怕 VIP/无版权），恢复 hedge
     const d = (response && response.data) || {};
     const url =
       (Array.isArray(d.url) && d.url[0]) ||
@@ -1382,7 +1394,9 @@ async function fetchKgOfficialMedia(song, quality) {
       quality: actualQuality,
     };
   } catch (e) {
-    if (httpStatusOf(e) === 429) coolLeg("official");
+    const st = httpStatusOf(e);
+    if (st === 429) coolLeg("official");
+    else if (st === 400 || st === 404 || st >= 500 || !st) kgOfficialFailStreak++;
     return null;
   }
 }
@@ -1942,7 +1956,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.7.4",
+  version: "0.7.5",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",
@@ -2073,9 +2087,15 @@ module.exports = {
       // T1 腿 B：74520 解析，700ms hedge——中转若快速回整首则不触发
       // v0.6.2：中转失败后走 74520 兜底（2026-11-24 中转大面积 404 回退）。
       // 74520 只能解析非 VIP 酷狗歌（VIP 四档全 404），无账号静默跳过。
+      // v0.7.5 自动版：官方连续失败>=2 时 hedge=0 立即开火；
+      // 官方提前回空也立即触发，不干等（不多打请求）。
       let hedgeTimer = null;
+      let dlFired = false;
       const dlLeg = new Promise((resolve) => {
-        hedgeTimer = setTimeout(async () => {
+        const fireDl = async () => {
+          if (dlFired) return;
+          dlFired = true;
+          if (hedgeTimer) clearTimeout(hedgeTimer);
           try {
             const dl = await resolveDl74520Url("kugou", song.id, quality, {
               title: song.title,
@@ -2085,7 +2105,11 @@ module.exports = {
           } catch (e) {
             resolve(null);
           }
-        }, 700);
+        };
+        hedgeTimer = setTimeout(fireDl, kgOfficialFailStreak >= 2 ? 0 : 700);
+        Promise.resolve(officialLeg).then((v) => {
+          if (!v) fireDl();
+        });
       });
 
       // T1：第一条带有效 URL 的胜出；全局 deadline 8s

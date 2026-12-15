@@ -9,17 +9,17 @@
     {
       "name": "风誰·酷狗",
       "url": "https://cdn.jsdelivr.net/gh/long-888-long/fengsui-musicfree@main/kg-fengsui.js",
-      "version": "0.7.4"
+      "version": "0.7.5"
     },
     {
       "name": "风誰·QQ音乐",
       "url": "https://cdn.jsdelivr.net/gh/long-888-long/fengsui-musicfree@main/qq-fengsui.js",
-      "version": "0.8.6"
+      "version": "0.8.7"
     },
     {
       "name": "风誰·酷我",
       "url": "https://cdn.jsdelivr.net/gh/long-888-long/fengsui-musicfree@main/kw-fengsui.js",
-      "version": "0.4.2"
+      "version": "0.4.3"
     }
   ]
 }
