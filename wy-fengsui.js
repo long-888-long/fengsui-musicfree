@@ -152,6 +152,13 @@
  *   6. 搜歌竞速加第二条官方腿 POST /api/cloudsearch/pc，与原官方
  *      搜索、中转 cloudsearch 三路竞速，谁先带数据用谁。
  *   播放链（中转+74520 竞速、试听验真）一字未动。
+ * v0.3.6 改动（2026-12-15，小更新，升第三位；海棠 404 自动版，
+ *   用户批准）：海棠 wy_song_kw.php 全线 404 时，74520 不再白等
+ *   700ms hedge——海棠连续 404 两次后 74520 与海棠同时开火，
+ *   海棠任一次回 200（端点恢复）自动加回 700ms hedge，健康时
+ *   行为与此前一致；海棠提前失败（<700ms 回空）也立即触发
+ *   74520，不干等 hedge 剩余时间（74520 本就会在 700ms 触发，
+ *   不多打请求）。试听门禁、deadline、其余腿一字未动。
  * v0.3.5 改动（2026-12-14，小更新，升第三位；提速全做）：
  *   死中转 ws.suol.cc 搜歌竞速腿与其余方法死腿全摘（补封面/
  *   详情/歌词/歌手/歌单补全/导入原串行挡在官方前面等超时），
@@ -531,6 +538,11 @@ const HAITANG_LEVEL = { low: "standard", standard: "standard", high: "exhigh", s
 const HAITANG_EXPECTED_BR = { standard: 128000, exhigh: 320000, lossless: 800000 };
 // 海棠档位 → 宿主实际档位（standard 实给 128k，如实报 low 不冒充）
 const HAITANG_QUALITY = { standard: "low", exhigh: "high", lossless: "super" };
+// v0.3.6 海棠 404 自动版：连续 404 计数。>=2 判定端点已死，
+// getMediaSource 里 74520 摘 hedge 立即开火；任一次回 200 清零
+// （端点恢复），自动加回 700ms hedge。只认 404 业务码/HTTP 404，
+// 试听拒掉、429 冷却、无版权等其它空结果不计数、不清零。
+let haitang404Streak = 0;
 
 /** 解析海棠 size 字段："8.92 MB" / "892 KB" / 纯数字字节 → 字节数，解析不了返回 0 */
 function parseHaitangSize(size) {
@@ -591,7 +603,12 @@ async function resolveHaitangUrl(song, quality, headers) {
       coolLeg("haitang");
       return null;
     }
+    if (body.code === 404) {
+      haitang404Streak++;
+      return null;
+    }
     if (body.code !== 200) return null;
+    haitang404Streak = 0; // 端点活着（哪怕这首是试听被拒），恢复 hedge
     const data = body.data || {};
     const url = data.url || null;
     if (!url) return null;
@@ -629,6 +646,7 @@ async function resolveHaitangUrl(song, quality, headers) {
     return res;
   } catch (e) {
     if (httpStatusOf(e) === 429) coolLeg("haitang");
+    if (httpStatusOf(e) === 404) haitang404Streak++;
     return null;
   }
 }
@@ -910,7 +928,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.3.5",
+  version: "0.3.6",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
@@ -1122,10 +1140,16 @@ module.exports = {
       // T1 腿 A：海棠立即开火（v0.3.4 替中转），验过是整首才算胜出
       const haitangLeg = resolveHaitangUrl(song, quality, headers);
 
-      // T1 腿 B：74520 解析，700ms hedge——海棠若快速回整首则不触发
+      // T1 腿 B：74520 解析，700ms hedge——海棠若快速回整首则不触发。
+      // v0.3.6 自动版：海棠连续 404>=2（端点已死）时 hedge=0 立即
+      // 开火；海棠提前回空也立即触发，不干等 hedge 剩余时间。
       let hedgeTimer = null;
+      let dlFired = false;
       const dlLeg = new Promise((resolve) => {
-        hedgeTimer = setTimeout(async () => {
+        const fireDl = async () => {
+          if (dlFired) return;
+          dlFired = true;
+          if (hedgeTimer) clearTimeout(hedgeTimer);
           try {
             const dl = await resolveDl74520Url("neteasemusic", songId, quality, {
               title: song.title,
@@ -1135,7 +1159,11 @@ module.exports = {
           } catch (e) {
             resolve(null);
           }
-        }, 700);
+        };
+        hedgeTimer = setTimeout(fireDl, haitang404Streak >= 2 ? 0 : 700);
+        haitangLeg.then((r) => {
+          if (!r) fireDl();
+        });
       });
 
       // T1：第一条验过是整首的胜出；全局 deadline 12s
