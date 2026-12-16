@@ -127,6 +127,12 @@
  *   callKgProxy 改立即认输桩，各方法直落官方兜底；导入
  *   短链解析死腿摘除。HEAD 验大小超时 3s→1.5s，门禁不变。
  *   酷狗 VIP 仍无合规新腿（74520 解不了），如实保留缺口。
+ * v0.7.5 改动（2026-12-15，小更新；自动绕开）：官方腿连续
+ *   真实失败>=2 时 74520 摘 700ms hedge 立即开火，恢复自动
+ *   加回；健康时时序不变。
+ * v0.7.6 改动（2026-12-16，小更新；自动绕开修复）：网关
+ *   请求吞 HTTP 错误回 null，v5/url 无响应此前被误清零、
+ *   失败永不计数；现 null 计真实失败、有响应才清零。
  *
  */
 
@@ -1307,6 +1313,9 @@ async function fetchKgPrivilege(song, qualityKey) {
 // 74520，不干等。只认 HTTP 400/404/5xx / 超时网络错 / dfid
 // 注册失败；VIP 预检拒绝、status!=1（无版权等）、试听门禁、
 // 429 冷却不计数、不清零；健康时行为不变。
+// v0.7.6 修复：网关请求吞错误回 null，v5/url 无响应此前被
+// 无条件清零、失败永不计数（自动绕开对官方腿失效）；现
+// null 计真实失败、有响应才清零，其余行为不变。
 let kgOfficialFailStreak = 0;
 
 async function fetchKgOfficialMedia(song, quality) {
@@ -1348,8 +1357,16 @@ async function fetchKgOfficialMedia(song, quality) {
       encryptKey: true,
       timeout: 4000,
     });
-    kgOfficialFailStreak = 0; // 端点活着（哪怕 VIP/无版权），恢复 hedge
-    const d = (response && response.data) || {};
+    // v0.7.6：kgGatewayRequest 吞 HTTP 错误回 null，此前无条件
+    // 清零使 v5/url 的 400/404/5xx/超时永不计数、自动绕开失效
+    // （2026-12-16 stub 时序实测）。null=真实失败计数；有响应
+    // 才清零（哪怕 VIP/无版权 status!=1，端点活着恢复 hedge）。
+    if (!response) {
+      kgOfficialFailStreak++;
+      return null;
+    }
+    kgOfficialFailStreak = 0;
+    const d = response.data || {};
     const url =
       (Array.isArray(d.url) && d.url[0]) ||
       (Array.isArray(d.backupUrl) && d.backupUrl[0]) ||
@@ -1956,7 +1973,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.7.5",
+  version: "0.7.6",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",

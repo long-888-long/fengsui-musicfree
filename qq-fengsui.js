@@ -217,6 +217,11 @@
  *   腿（api.vkeys.cn，档位 6/8/10 显式传、禁用默认 Hi-Res），
  *   URL 过试听黑名单 + HEAD 验大小 fail-closed 才胜出；搜索、
  *   官方 vkey、74520 与竞速时序（700ms hedge、12s deadline）不变。
+ * v0.8.7 改动（2026-12-15，小更新；自动绕开）：vkey 与
+ *   vkeys 两快腿连续真实失败>=2 时 74520 摘 hedge 立即
+ *   开火，任一腿成功清零恢复；健康时时序不变。
+ * v0.8.8 改动（2026-12-16，小更新）：vkeys 110000 与
+ *   110001 同为账号池故障，一并计真实失败。
  *
  */
 
@@ -1849,7 +1854,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.8.7",
+  version: "0.8.8",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -1984,8 +1989,10 @@ module.exports = {
           const body = response.data;
           const url = body && body.code === 0 && body.data && body.data.url;
           // v0.8.7：风控码 110001 计真实失败；code 0 清零（哪怕
-          // 试听被拒）；其它业务码（无版权等）不计数不清零
-          if (body && body.code === 110001) vkeysFailStreak++;
+          // 试听被拒）；其它业务码（无版权等）不计数不清零。
+          // v0.8.8：110000「HTTP客户端异常」与 110001 同为账号池
+          // 故障（2026-12-16《董小姐》两码交替实测），一并计数。
+          if (body && (body.code === 110001 || body.code === 110000)) vkeysFailStreak++;
           else if (body && body.code === 0) vkeysFailStreak = 0;
           // code!==0 或无 url：不重试，直接靠其它腿
           if (!url || typeof url !== "string") return null;
