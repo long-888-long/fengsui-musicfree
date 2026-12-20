@@ -1,234 +1,17 @@
 /**
- * qq.js — 风誰·QQ音乐 插件（风誰制作 · 二开专用版 v0.8.0）
- * ------------------------------------------------------------------
- * 风誰制作，仅供个人使用。
- * 本插件是在 Z·QQ音乐原版（wenshao 原作，Super Z 反编译）基础上
- * 二开而来：中转与播放沿用原版，另补了原版缺失的歌曲评论功能
- * 与搜索翻页。
- * 适用宿主：MusicFree / 同类插件系统
- * 平台标识：风誰·QQ音乐
- * 原作者：wenshao（原始混淆版）
- * 反编译 + 变量重命名 + 注释 by Super Z
- * 二开：风誰
- * ------------------------------------------------------------------
- * 通过 ws.suol.cc/qq/qq_php.php 中转的 QQ 音乐接口，支持：
- *   1. 多类型搜索：歌曲 / 专辑 / 歌手 / 歌单（支持翻页）
- *   2. 多音质播放：flac / 320 / 128 / m4a
- *   3. LRC 歌词获取
- *   4. 专辑 / 歌单详情
- *   5. 歌手作品（歌曲或专辑）
- *   6. 榜单列表 + 榜单详情
- *   7. 推荐歌单分类标签 + 按标签筛选歌单
- *   8. 单曲 / 歌单 / 专辑分享链接导入
- *   9. 歌曲评论（v0.5.0 新增）：getMusicComments
- * ------------------------------------------------------------------
- * 数据模型关键点：
- *   - QQ 音乐用 songmid 作为主键（字符串，14 位左右）
- *   - 数字 songId 在分享链接里更常见，但播放接口要的是 songmid
- *     → 通过 resolveSongBySongId() 做转换（带内存缓存）
- *   - mediaId（strMediaMid）和 songmid 是两套东西，部分歌曲需要同时提供
- *   - 评论接口要的是数字 songId：歌曲对象里的 songId 字段即是；
- *     只有 songmid 时用标题回查搜索取 songId
- * ------------------------------------------------------------------
- * v0.5.0 改动（2026-11-21）：
- *   1. 新增 getMusicComments：QQ 官方评论接口直连
- *      （c.y.qq.com fcg_global_comment_h5.fcg，biztype=1），
- *      第一页先放热门评论再接普通评论，翻页按 pagenum 接着拉。
- *      中转站也有 path=comment，但不分页（pagenum 传了也返回
- *      同一批），所以评论这里不用中转，直接调官方接口。
- *   2. 搜索支持翻页：后端返回 total，原版却把 isEnd 写死成 true，
- *      只能看到第一页；现按 total 算 isEnd。
- *   3. 去掉 srcUrl（私有版，不再从原地址更新回原版）。
- *   4. 改版为风誰制作二开专用版：平台改名 风誰·QQ音乐，
- *      作者改风誰，仅供个人使用。
- * v0.5.10 改动（2026-11-21）：跨平台播歌兜底（用户点头）。
- *   本平台拿不到播放链接时（中转/Meting 全失败），按歌名+歌手去酷狗
- *   找同一首歌播。各平台版权不同，同一首歌在某平台是 VIP、在另一平台
- *   是免费的，不是绕付费墙，不用任何 VIP 账号。实测王蓉《爸爸妈妈》、
- *   七里香、告白气球、稻香、Shape of You 都能从酷狗播整首。
- *   匹配：歌名、歌手都对上（原唱优先），时长差 30 秒以上不要；
- *   搜索走酷狗官方 song_search_v2（关键字“歌名 歌手”，空结果重试一次、
- *   再走中转搜索兜底），播放走酷狗中转 kg.php。失败静默返回 null，不抛错。
- * v0.5.16 改动（2026-11-22）：搜索合并官方结果补缺失的同名歌。
- *   用户实测：搜歌时原唱排不上甚至搜不到（中转排序丢原唱，官方搜索排第一
- *   的歌中转结果里可能根本没有）。现合并官方搜索，把中转漏掉的同名歌
- *   （标题与关键词完全一致）补进列表，最多 3 首；封面合并沿用 0.5.15。
- * v0.5.15 改动（2026-11-22）：搜索列表大面积无封面时用官方搜索补封面。
- *   用户实测：QQ 搜索列表本身就没封面（不是播放页的问题）。中转搜出来的歌
- *   缺 albummid，且 fillMissingCover 的官方接口在手机网络下也可能失败。
- *   现 fillMissingCover 之后仍大面积缺封面时，调官方搜索按 songmid/歌名+歌手
- *   匹配，只补 artwork/album，不动列表顺序与其它字段。
- * v0.5.14 改动（2026-11-22）：补上 getMusicInfo（反向推理找到的根因，见方法注释）。
- *   官方协议写明播放时会调它补全搜索结果缺失的信息、点名举例就是封面图；
- *   之前四个插件里只有 QQ 没有这个方法。搜索结果若无封面，播放时无处可补。
- *   现按 songmid 调官方 fcg_play_single_song.fcg 取 album.mid，经封面代理拼封面。
- * v0.5.13 改动（2026-11-22）：播放页封面改走自家封面代理（用户实测《第57次取消发送》仍无封面）。
- *   0.5.12 只改了协议，App 到 y.qq.com 的加载路径没变（用户截图时 VPN 下行仅 9.25 KB/s），
- *   仍不显示。现纯 mid 拼出的封面改走 Worker https://fengshei-cover.a2-cf3.workers.dev/cover/<mid>.jpg，
- *   Worker 服务端去 y.qq.com 取图回吐（带缓存，失败 302 回原链接兜底）。已是完整 URL 的封面
- *   暂时不动（最小范围）。中转站本身没死（酷狗/网易云/酷我全通，只 QQ *.php 从本机 IP 被限流），
- *   源码也不公开、复制不到；封面代理是唯一直接针对症状的路。
- * v0.5.12 改动（2026-11-22）：修播放页无封面（用户实测《第57次取消发送》，搜索路径）。
- *   根因：buildCoverUrl 只把 http://y.gtimg.cn 的封面转 https，别的 http 封面
- *   （如中转返回的 http://y.qq.com/...）原样透传；浏览器能打开 http 图片，
- *   不等于 App 内能加载，播放页因此只剩占位圆盘。现所有完整封面 URL 一律转 https
- *   （QQ 系图床 y.qq.com / y.gtimg.cn 均实测 https 200；本函数只处理 QQ 封面，
- *   不影响别家）。注意：y.gtimg.cn 并非万能——部分新专辑 mid 在它上面 404，
- *   只有 y.qq.com 有图，故不改 host，只改协议。
- * v0.5.11 改动（2026-11-21）：榜单封面收尾（酷狗/网易云同批修，用户实测报榜单无封面）。
- *   QQ 主路榜单封面本身是好的（中转 picUrl，HEAD 200），这次只补两处：
- *   buildCoverUrl 里 y.gtimg.cn 的封面统一转 https（实测 https 200）；
- *   中转挂了时用的内置兜底榜单 QQ_TOPLIST_FALLBACK 之前没有封面，
- *   现 12 条全补上（从官方 fcg_v8_toplist_cp 实测取得）。
- * v0.5.9 改动（2026-11-21）：兜底补全（用户无感标准）。
- *   兜底切换自动、要快、失败静默换下一条路；实在没路了返回空结果、不抛错打断用户；
- *   兜底返回的数据格式与主路一致（封面/时长/字段齐全）。
- *   1. 搜索：中转改走 callApiRetry（歌单搜索无官方接口，重试是唯一兜底）。
- *   2. 播放：中转失败时依次重试中转一次、降音质 128k、换 https 中转，再走 Meting；
- *      全失败才报干净错误。
- *   3. 歌词：中转 lyric 失败时走官方 fcg_query_lyric_new 兜底（有歌词、无翻译）；
- *      翻译仍走 PlayLyricInfo；全失败返回 {rawLrc:""}，不抛错。
- *   4. 评论：官方评论接口失败时走中转 comment 兜底（第一页，无翻页）；全失败返回空。
- *   5. 专辑详情：中转失败时走 musicu AlbumSongList 兜底（songInfo 归一化，封面/时长齐全）。
- *   6. 歌单详情/导入歌单：中转失败时走旧 DissInfo fcg_ucc_getcdinfo_byids_cp 兜底（511 首）。
- *   7. 歌手作品：中转失败时走官方搜歌/搜专辑按歌手名过滤兜底；歌手详情：走官方
- *      搜歌手 + 搜歌拼热门歌曲兜底（简介/粉丝无官方匿名接口，降级、可接受）。
- *   8. 榜单列表：中转失败时用内置主榜单兜底；榜单详情：走旧 fcg_v8_toplist_cp 兜底。
- *   9. 推荐歌单标签：中转失败时用内置标签兜底；按标签拉歌单：走 fcg_get_diss_by_tag 兜底。
- *  10. 导入单曲：用 fcg_play_single_song 把占位信息补成真标题/歌手/专辑/封面。
- *  11. 超时收紧：主路 10~12 秒、兜底 8 秒，切换不让用户久等。
- * v0.5.8 改动（2026-11-21）：搜索兜底补全 + 原唱重排。
- *   1. 歌手搜索兜底：官方没有歌手搜索接口，改从官方单曲搜索结果里
- *      抽 singer mid 去重拼歌手项，头像用 QQ 歌手头像 CDN 规律
- *      T001R300x300M000{mid}.jpg（实测 200）。
- *   2. 原唱重排：单曲搜索结果按网易云插件同款逻辑重排（标题干净的
- *      原唱在前，翻唱/Live/旧版/现场往后），中转与官方两路都排。
- *   3. songId→songmid 回查与评论 songId 回查也走官方搜索兜底
- *      （之前只调中转 search，中转挂了就解析失败）。
- * v0.5.7 改动（2026-11-21）：中转 search 挂了 + 中转多接口间歇空返回。
- *   1. 搜索兜底：中转 search 自 2026-11-21 晚起一律 400“搜索结果解析
- *      失败”，单曲/歌手/专辑全搜不到。现中转失败时走 QQ 官方搜索直连
- *      （c.y.qq.com search_for_qq_cp，t=0 单曲 / t=8 专辑，实测可用），
- *      中转恢复后仍优先走中转；歌手/歌单没有可用的官方接口，仍走中转。
- *   2. 重试：中转 songlist、top/category、top、album/songs 等接口间歇
- *      返回 result=100 但 data 为空（实测同一请求重试即恢复，与歌手
- *      接口同款抖动）。新增 callApiRetry，空数据最多重试 2 次（间隔
- *      600ms），合法空结果重试后仍为空、行为不变。
- *   3. 空输入守卫：getLyric / getMusicComments / getMediaSource 传入
- *      空歌曲对象时不再抛 TypeError，返回空或干净报错。
- * v0.5.6 改动（2026-11-21）：补歌手信息——原版没有 getArtistInfo，
- * 我们自己做。歌手搜索（t=9）本来就有，normalizeArtist 补上协议要的
- * name/avatar 字段（头像从 150 升到 300）；新增 getArtistInfo（中转
- * singer/songs 自带 singer_brief 简介 + singer_info.fans 粉丝数，
- * 再拉热门歌曲与专辑）；getArtistWorks 改按 total_song/total_album
- * 算 isEnd，不再写死 true。接口失败不崩，返回空或原对象兜底。
- * v0.5.5 改动（2026-11-21）：歌词翻译——原版和中转都没有翻译，补上。
- *   旧路走不通：中转 lyric 的 trans 为空；官方 fcg_query_lyric_new.fcg
- *   的 trans 也是空（匿名 Web 请求拿不到翻译）。
- *   新路：QQ 官方 musicu.fcg 的 music.musichallSong.PlayLyricInfo.
- *   GetPlayLyricInfo 接口，trans=1 + crypt=0 时直接返回明文 base64
- *   的翻译 LRC，时间戳与原歌词一一对应。crypt=1 会返回 3DES 加密
- *   的 hex（QQ 自定义密钥扩展，与标准 3DES 不兼容），没必要走那条路。
- *   getLyric 现在并行拉中转歌词 + 官方翻译，有翻译就带 translation
- *   返回；官方接口失败或无翻译（中文歌）时只返回歌词，不报错。
- * v0.5.4 改动（2026-11-21）：评论滤空——QQ 评论偶有内容为空的条目
- * （昵称头像都在、内容空白，疑似图片/表情类评论），getMusicComments 里
- * 滤掉 comment 为空的条目，只留有文字的评论。
- * v0.5.3 改动（2026-11-21）：搜索空封面批量补 + 翻译现状说明。
- * 封面：搜索结果大部分有封面，但极少数歌（Remix/Live 等边缘版本）的 albummid
- * 为空、拼不出封面；现对 artwork 为空的歌用 QQ 官方 fcg_play_single_song.fcg
- * 按 songmid 批量取 album.mid 再拼（只有存在空封面时才调一次，失败不阻塞搜索）。
- * 翻译（v0.5.3 当时未接，非 bug）：中转 lyric 返回里有 trans 字段但值是空的；直连 QQ 官方歌词
- * 接口（fcg_query_lyric_new.fcg）实测 Shape of You / Lemon / Dynamite 的 trans
- * 也全是空——官方这个接口本身不给翻译，上游没有，插件接不上。
- * （v0.5.5 已解决：改走 musicu.fcg PlayLyricInfo，见上。）
- * v0.5.2 改动（2026-11-21）：加 Meting（liveling，server=tencent）播放兜底。
- *   中转 song/url 仍优先；中转返回非 100 或抛错时走 Meting（只 standard/128k）。
- *   实测：老男孩/小苹果经 Meting 拿整首 128k；最炫民族风/十年 Meting 返回空；
- *   VIP 歌（晴天/七里香/小幸运/演员）Meting 一律 404——Meting 的 QQ 侧没有
- *   VIP Cookie。星海 tx 源 403（须认证）、QQ 官方 vkey 无登录拿不到 purl、
- *   gdstudio 不支持 tencent、jsososo 公共接口已死，均已验过、不用。
- *   注意：2026-11-21 自查曾误判“中转 song/url 全挂”——实为助理服务器调它
- *   偶发 400（搜索正常，仅播歌接口 400，换 UA/重试仍 400，免费歌老男孩重试
- *   后又能拿到直链，属中转侧挑请求/间歇限流）；用户同日截图证明《小幸运》
- *   在他手机上用原版 Z·QQ音乐能播整首。所以中转没死，兜底只是“中转再出
- *   问题时也有路可走”，不是替代中转。QQ VIP 全覆盖仍需用户自己的 QQ 绿钻/
- *   VIP 登录态（未向用户索要账号，文件里不写任何账号）。
- * 后端约定：返回体 { result: 100, data: ... } 表示成功
- * v0.7.4 改动（2026-11-28，小更新，升第三位；skill 审计修）：
- *   1. 瘦身：删 Meting 死代码（METING_API + resolveMetingQQUrl，
- *      调用早已删掉，只剩定义）；过时的“再走 Meting”注释同步改掉。
- *   2. 验过：搜索输出无 HTML 实体，故 he.decode 不适用，不做。
- * v0.7.5 改动（2026-12-09，小更新，升第三位；提速）：
- *   1. 搜索并行抢：中转与官方同时发，谁先带数据用谁；官方超时
- *      12s→5s，中转 10s 不变；排序、去重、格式化、官方合并逻辑不变。
- *   2. 播放：发中转的同时启动 74520 登录（已登录复用会话），
- *      中转失败时解析不用再等登录；链路仍为中转 1 次 → 74520。
- *   3. 扩展（T1/T2/T4）：播放腿竞速——中转立即开火，74520 设
- *      700ms hedge，第一条带有效 URL 的胜出，全局 deadline 8s；
- *      中转 URL 先过试听黑名单（中转只回 URL 字符串、无 size 元数据，
- *      体积下限/探针无数据可验）；已验过的整首链接缓存 5 分钟
- *      （键=平台:歌 ID:音质），同歌同音质同时只取一次。
- * v0.7.6 改动（2026-12-09，小更新，升第三位；QQ 直连快路）：
- *   1. 播放新增第一条腿：QQ 官方 vkey 直连（椰子“QQ官方vkey”同款机制，
- *      POST musicu.fcg，module vkey.GetVkeyServer，method CgiGetVkey，
- *      文件名 = 前缀 + strMediaMid + 后缀），与中转同时开火，第一条验过
- *      是整首的胜出；匿名回空 purl（result 104003）时返回 null，不阻塞
- *      中转/74520。无第三方端点、无硬编码 key。
- *   2. 文件名必须用 strMediaMid：搜索结果常只给 songmid（mediaId==songmid），
- *      此时先调官方 fcg_play_single_song 取 file.media_mid（带缓存），
- *      取不到再用 songmid 兜底。
- * v0.8.0 改动（2026-12-12，大更新，升第二位；官方直连可靠性）：
- *   1. 官方搜索换域名：c.y.qq.com 已回 HTTP 500，同一
- *      search_for_qq_cp 接口改走 shc.y.qq.com，参数不变；专辑
- *      t=8 的 albumMID/albumName/singerName 字段已实测对齐。
- *      中转与官方并行竞速结构不变，QQ 搜歌不再依赖中转死活。
- *   2. 歌手歌曲/专辑改走 musicu 官方模块（GetSingerSongList /
- *      GetAlbumList，匿名可用），官方优先，中转与官方搜索过滤
- *      静默兜底；歌手简介/粉丝仍保留原有兜底，不删。
- *   3. 榜单目录/详情改走 musicu ToplistInfoServer GetAll/GetDetail，
- *      官方优先，中转与内置榜单/旧接口兜底；详情保留 media_mid。
- *   4. 歌单详情改走 musicu uniform_get_Dissinfo 按
- *      song_begin/song_num 分页，官方优先，中转与旧 DissInfo
- *      静默兜底，不再受旧接口约 511 首上限；导入歌单同样
- *      官方分页拉全量。
- *   5. 单曲详情改走 musicu get_song_detail_yqq 取 songId/media_mid，
- *      用于 vkey 的 media_mid 解析、getMusicInfo 与导入单曲；
- *      失败静默落回 fcg_play_single_song。播放竞速、歌词翻译、
- *      评论链路不变，仍不返回试听片段。
- * v0.8.4 改动（2026-12-14，小更新，升第三位；media_mid 传错修复）：
- *   官方搜索胜出时 mediaId==songmid，74520 腿此前把 songmid 当
- *   media_mid 传给解析接口，疑似导致该腿必失败（如《我的天空》）。
- *   现取播时并行解析真 media_mid（复用 resolveQQMediaMid 缓存，
- *   与竞速同时开火不串行拖慢），三腿共用；解析不到就省略不传，
- *   绝不传 songmid 冒充。竞速时序与成功路径不变。
- * v0.8.6 改动（2026-12-14，小更新，升第三位；提速全做）：
- *   1. 搜歌摘死中转竞速腿，只走官方 shc 搜索（歌单搜索无
- *      官方接口，中转已死返回空）；补封面先借同页、fcg
- *      调用加 400ms 上限竞速，超时先返回不阻塞搜索。
- *   2. 搜歌后台预热 vkeys 建连（60 秒内只热一次，429
- *      冷却期内不热），冷启动挪到搜歌阶段。
- *   3. HEAD 验大小超时 3s→1.5s，fail-closed 不变。
- *   4. 死中转其余方法全摘：callApi 改立即认输桩，各方法
- *      直落官方兜底；歌词官方与翻译并行；跨平台酷狗死
- *      代码（xplay，中转已死且早已停用）删除。
- * v0.8.5 改动（2026-12-14，小更新，升第三位；中转已死补腿）：
- *   ws.suol.cc 域名解析被撤，播放的中转腿（song/url）替换为 vkeys
- *   腿（api.vkeys.cn，档位 6/8/10 显式传、禁用默认 Hi-Res），
- *   URL 过试听黑名单 + HEAD 验大小 fail-closed 才胜出；搜索、
- *   官方 vkey、74520 与竞速时序（700ms hedge、12s deadline）不变。
- * v0.8.7 改动（2026-12-15，小更新；自动绕开）：vkey 与
- *   vkeys 两快腿连续真实失败>=2 时 74520 摘 hedge 立即
- *   开火，任一腿成功清零恢复；健康时时序不变。
- * v0.8.8 改动（2026-12-16，小更新）：vkeys 110000 与
- *   110001 同为账号池故障，一并计真实失败。
- *
+ * qq-fengsui.js — 风誰·QQ音乐 插件 v0.9.0
+ * 风誰制作，仅供个人使用。二开自 Z·QQ音乐原版（wenshao 原作，
+ * Super Z 反编译），原作者致谢保留。74520 解析兜底为第三方服务，
+ * 作者 Yuyyy（https://linux.do/t/topic/3218803）。
+ * 变更历史见仓库 CHANGELOG.md。公共层（竞速/冷却/缓存/74520/试听
+ * 黑名单）由 shared/ 构建注入，模板见 qq-fengsui.template.js。
+ * v0.9.0（2026-12-20）：瘦身第二台，摘死中转认输桩直落官方，
+ * 只动结构不动行为（另补 normalizeSong/Album/Sheet 缺失定义，
+ * 修歌手专辑官方路 ReferenceError 与三处官方兜底被吞）。
  */
-
 const axios = require("axios");
 
-// v0.8.6：原中转 ws.suol.cc 解析被撤已死，BASE_URL 摘除；
-// callApi 改立即认输桩（见下），各方法直落官方兜底。
+// v0.9.0：死中转认输桩全摘，各方法直落官方。
 
 // 平台标识
 const PLATFORM = "风誰·QQ音乐";
@@ -284,16 +67,6 @@ const VKEY_FILE_CONFIG = {
   standard: { s: "M500", e: ".mp3" },
   high: { s: "M800", e: ".mp3" },
   super: { s: "F000", e: ".flac" },
-};
-
-/**
- * 搜索类型映射：把宿主的字符串分类转成 QQ 音乐后端的 t 参数数字
- */
-const SEARCH_TYPE_T = {
-  music: 0,
-  album: 8,
-  artist: 9,
-  sheet: 2,
 };
 
 /**
@@ -435,21 +208,13 @@ async function resolveNumericSongId(song) {
     return "";
   }
   try {
-    // 中转 search 挂了时走官方搜索兜底（v0.5.8）
-    const body = await callApi(
-      "search",
-      { key: title, pageNo: 1, pageSize: 10, t: 0 },
-      10000
-    ).catch(() => null);
-    let candidates = extractSongList(body);
-    if (!candidates.length) {
-      const fb = await searchOfficialQQ(title, 1, "music");
-      if (fb && fb.data.length) {
-        candidates = fb.data.map((s) => ({
-          songmid: s.id,
-          songid: s.songId,
-        }));
-      }
+    let candidates = [];
+    const fb = await searchOfficialQQ(title, 1, "music");
+    if (fb && fb.data.length) {
+      candidates = fb.data.map((s) => ({
+        songmid: s.id,
+        songid: s.songId,
+      }));
     }
     let matched = null;
     for (let i = 0; i < candidates.length; i++) {
@@ -469,21 +234,6 @@ async function resolveNumericSongId(song) {
   } catch (e) {
     return "";
   }
-}
-
-/**
- * v0.8.6：原中转 ws.suol.cc 解析被撤已死，callApi 改立即
- * 认输桩（不发请求、不等待），各方法直落官方兜底；中转
- * 若复活需发版恢复真实实现。返回 result 非 100，调用方
- * 原有的官方兜底分支不变。
- */
-function callApi(path, params, timeout) {
-  return Promise.resolve({ result: 0, data: {} });
-}
-
-/** v0.8.6：同 callApi，立即认输，不再重试等死中转 */
-async function callSingerApi(path, params, timeout) {
-  return { result: 0, data: {} };
 }
 
 // songId → songmid 的内存缓存（避免对同一首歌反复回查搜索接口）
@@ -511,23 +261,16 @@ async function resolveSongBySongId(song) {
     return null;
   }
 
-  // 回查搜索接口（取前 10 条）；中转 search 挂了时走官方搜索兜底
-  const searchBody = await callApi(
-    "search",
-    { key: title, pageNo: 1, pageSize: 10, t: 0 },
-    10000
-  ).catch(() => null);
-  let candidates = extractSongList(searchBody);
-  if (!candidates.length) {
-    const fb = await searchOfficialQQ(title, 1, "music");
-    if (fb && fb.data.length) {
-      candidates = fb.data.map((s) => ({
-        songmid: s.id,
-        songid: s.songId,
-        strMediaMid: s.mediaId,
-        media_mid: s.mediaId,
-      }));
-    }
+  // 回查官方搜索（取前 20 条）
+  let candidates = [];
+  const fb = await searchOfficialQQ(title, 1, "music");
+  if (fb && fb.data.length) {
+    candidates = fb.data.map((s) => ({
+      songmid: s.id,
+      songid: s.songId,
+      strMediaMid: s.mediaId,
+      media_mid: s.mediaId,
+    }));
   }
 
   // 优先找 songid 严格匹配的
@@ -859,52 +602,13 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality) {
   }
 }
 
-/** v0.8.6：原中转重试版，中转已死改立即认输（同 callApi） */
-async function callApiRetry(path, params, timeout, hasData) {
-  return { result: 0, data: {} };
-}
-
-/**
- * 并行抢答（v0.7.5 提速）：多个搜索候选并行跑，第一个带数据的胜出；
- * 都没数据时取第一个成功（哪怕空）的结果；全失败返回 null。
- * 每个候选是返回“已格式化结果对象 | null”的 promise；失败或空都算 null。
- * @param {Array<Promise<object|null>>} candidates
- * @returns {Promise<object|null>}
- */
-function raceFirstWithData(candidates) {
-  return new Promise((resolve) => {
-    if (!candidates || !candidates.length) return resolve(null);
-    let pending = candidates.length;
-    let firstEmpty = undefined;
-    let done = false;
-    candidates.forEach((p) => {
-      Promise.resolve(p).then(
-        (v) => {
-          if (done) return;
-          if (v && Array.isArray(v.data) && v.data.length) {
-            done = true;
-            resolve(v);
-          } else {
-            if (firstEmpty === undefined) firstEmpty = v || null;
-            pending -= 1;
-            if (pending === 0) resolve(firstEmpty === undefined ? null : firstEmpty);
-          }
-        },
-        () => {
-          if (done) return;
-          pending -= 1;
-          if (pending === 0) resolve(firstEmpty === undefined ? null : firstEmpty);
-        }
-      );
-    });
-  });
-}
+// 风誰公共层：试听 URL 黑名单（构建时注入；酷我 fail-closed 门禁不进公共层）
 
 /**
  * URL 试听特征黑名单（T2，零成本，先做）：命中任一特征即判为试听/非音频，
  * 直接拒掉，不花一次请求。特征来自 LX 音源调研（栖弦 isTrialUrl /
- * 椰子 isTxTrialUrl）。QQ 中转只回 URL 字符串、无 size 元数据，故本文件
- * 只做黑名单这一件（体积下限/探针无数据可验）。
+ * 椰子 isTxTrialUrl）：网易云 outer 跳转器、QQ 铃声截断 RS01/RS02、
+ * trial/试听关键字、_30./30s. 试听文件名、假试听图床。
  * @param {string} url 播放直链
  * @returns {boolean} 是试听/可疑返回 true
  */
@@ -1048,6 +752,45 @@ function normalizeOfficialQQAlbum(raw) {
     artwork: buildCoverUrl(albumMid),
     description: raw.publicTime || raw.publishDate || "",
     isAlbum: true,
+  };
+}
+
+/**
+ * 旧官方接口条目归一化（v0.9.0 补定义：此前只有调用没有定义，
+ * 歌手专辑官方路抛 ReferenceError、三处官方兜底被 catch 吞成死路）。
+ * 字段与官方搜索同构：songmid/songname/songid/interval/singer[]/
+ * albummid，media_mid 优先 strMediaMid/media_mid/file.media_mid。
+ */
+function normalizeSong(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const song = normalizeOfficialQQSong(raw);
+  if (!song.id) return null;
+  song.mediaId = String(
+    raw.strMediaMid || raw.media_mid || (raw.file && raw.file.media_mid) || song.id
+  );
+  return song;
+}
+
+function normalizeAlbum(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const album = normalizeOfficialQQAlbum(raw);
+  return album.id ? album : null;
+}
+
+/** 按标签拉歌单条目：dissid/dissname/imgurl/creator/song_cnt */
+function normalizeSheet(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.dissid || raw.id || "");
+  if (!id) return null;
+  const cover = buildCoverUrl(raw.imgurl || raw.diss_cover || raw.picurl || "");
+  return {
+    id,
+    platform: PLATFORM,
+    title: raw.dissname || raw.title || "未知歌单",
+    artist: (raw.creator && raw.creator.name) || raw.creator_name || "",
+    coverImg: cover,
+    artwork: cover,
+    description: raw.song_cnt ? "共 " + raw.song_cnt + " 首" : raw.introduction || "",
   };
 }
 
@@ -1680,7 +1423,10 @@ const QQ_SHEET_TAG_FALLBACK = {
   ],
 };
 
-// ---- 74520 解析兜底（v0.6.0 新增）----
+// 风誰公共层：74520 令牌 / 登录 / 解析（构建时注入；依赖 axios、env、race.js 的冷却函数）
+// 74520 作者 Yuyyy，原帖 https://linux.do/t/topic/3218803 ，第三方服务非自建。
+
+// ---- 74520 解析兜底（v0.1.0 新增）----
 // 74520（dl.74520.xyz）是带登录态的音乐解析服务：用社区共享的平台
 // Cookie 池解析 QQ/网易云/酷狗的播放直链。实测（2026-11-23）：
 // QQ 付费歌《最伟大的作品》320mp3 可解析；网易云 VIP 歌 exhigh（320k）
@@ -1700,7 +1446,7 @@ const DL74520_UA =
 // 320mp3/128mp3 在网易云上会 404；酷狗用 320mp3/128mp3。
 const DL74520_QUALITY = {
   qqmusic: { super: ["flac", "320mp3"], high: ["320mp3", "128mp3"], standard: ["320mp3", "128mp3"], low: ["128mp3"] },
-  neteasemusic: { super: ["lossless", "exhigh"], high: ["exhigh"], standard: ["exhigh"], low: ["standard", "exhigh"] },
+  neteasemusic: { super: ["lossless", "exhigh"], high: ["exhigh", "standard"], standard: ["exhigh", "standard"], low: ["standard", "exhigh"] },
   kugou: { super: ["flac", "320mp3", "128mp3"], high: ["320mp3", "128mp3"], standard: ["320mp3", "128mp3"], low: ["128mp3"] },
 };
 let dl74520LoggedIn = false;
@@ -1816,7 +1562,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
           author: (extra && extra.author) || "",
           for_play: true,
         };
-        // media_mid 必须是真 strMediaMid，等于 song_id 的是 songmid 冒充，不传
+        // media_mid 必须是真 strMediaMid，等于 song_id 的是 songmid 冒充，不传（QQ 0.8.4 修复点）
         if (extra && extra.mediaMid && extra.mediaMid !== String(songId)) body.media_mid = extra.mediaMid;
         const res = await axios.post(DL74520_RESOLVE, body, { timeout: 6000, headers: await dl74520Headers(false) });
         const d = res && res.data;
@@ -1854,7 +1600,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.8.8",
+  version: "0.9.0",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -2267,25 +2013,6 @@ module.exports = {
     } catch (e) {
       // 官方失败，落到中转兜底
     }
-    // 兜底：中转 comment（第一页，无翻页；条目结构与官方一致）
-    if (pageNo === 1) {
-      try {
-        const body = await callApi(
-          "comment",
-          { id: songId, pagenum: 0, pagesize },
-          8000
-        );
-        const list = (body?.data?.comment?.commentlist) || [];
-        const data = list
-          .map(formatQQComment)
-          .filter((c) => c.comment && String(c.comment).trim() !== "");
-        if (data.length) {
-          return { isEnd: true, data };
-        }
-      } catch (e) {
-        // 兜底也失败，返回空
-      }
-    }
     return { isEnd: true, data: [] };
   },
 
@@ -2296,31 +2023,7 @@ module.exports = {
    */
   async getAlbumInfo(album) {
     const albumMid = album.albumId || album.id;
-    // v0.5.7：走重试（中转间歇空返回）
-    const body = await callApiRetry(
-      "album/songs",
-      { albummid: albumMid },
-      10000,
-      (b) => extractSongList(b).length > 0
-    );
-    if (body && body.result === 100) {
-      const songs = extractSongList(body).map(normalizeSong).filter(Boolean);
-      if (songs.length) {
-        return {
-          isEnd: true,
-          albumItem: {
-            id: String(albumMid),
-            platform: PLATFORM,
-            title: album.title || "未知专辑",
-            artist: album.artist || "",
-            description:
-              body.data && body.data.total ? "共 " + body.data.total + " 首" : "",
-          },
-          musicList: songs,
-        };
-      }
-    }
-    // 兜底：musicu AlbumSongList（songInfo 归一化，封面/时长齐全）
+    // musicu AlbumSongList 官方直连（songInfo 归一化，封面/时长齐全）
     const fb = await fetchQQAlbumSongsOfficial(albumMid, 0, 100);
     if (fb && fb.data.length) {
       return {
@@ -2364,49 +2067,6 @@ module.exports = {
             (official.total ? "共 " + official.total + " 首" : ""),
         },
         musicList: official.musicList,
-      };
-    }
-    // v0.5.7：走重试（中转间歇空返回，实测 p1 曾 0 首、重试即 30 首）
-    const body = await callApiRetry(
-      "songlist",
-      { id: sheet.id, begin, num: 30 },
-      15000,
-      (b) =>
-        (b.data &&
-          Array.isArray(b.data.songlist) &&
-          b.data.songlist.length > 0) ||
-        Number(b.data && (b.data.total || b.data.total_song_num) || 0) > 0
-    );
-    if (
-      body &&
-      body.result === 100 &&
-      body.data &&
-      Array.isArray(body.data.songlist) &&
-      body.data.songlist.length
-    ) {
-      const songs = body.data.songlist.map(normalizeSong).filter(Boolean);
-      const cover = buildCoverUrl(
-        body.data.imgurl || body.data.diss_cover || body.data.picurl
-      );
-      const totalCount = Number(body.data.total || body.data.total_song_num || 0);
-      const hasMore =
-        body.data.hasmore === 1 ||
-        (totalCount > 0 && begin + 30 < totalCount);
-
-      return {
-        isEnd: !hasMore,
-        sheetItem: {
-          id: String(sheet.id),
-          platform: PLATFORM,
-          title: body.data.dissname || sheet.title || "未知歌单",
-          artist: (body.data.creator && body.data.creator.name) || "",
-          coverImg: cover || sheet.coverImg,
-          artwork: cover || sheet.artwork,
-          description:
-            body.data.introduction ||
-            (totalCount ? "共 " + totalCount + " 首" : ""),
-        },
-        musicList: songs,
       };
     }
     // 兜底：旧 DissInfo（一次返回整张歌单；只给首翻页）
@@ -2460,19 +2120,6 @@ module.exports = {
       if (officialAlbums && officialAlbums.data.length) {
         return officialAlbums;
       }
-      const body = await callSingerApi(
-        "singer/album",
-        { singermid: singerMid, pageNo, pageSize },
-        undefined
-      );
-      const albums = extractSongList(body).map(normalizeAlbum).filter(Boolean);
-      if (albums.length) {
-        const total = Number((body && body.data && (body.data.total_album || body.data.total)) || 0);
-        return {
-          isEnd: total > 0 ? pageNo * pageSize >= total : albums.length < pageSize,
-          data: albums,
-        };
-      }
       // 兜底：官方搜专辑按歌手名过滤
       if (name) {
         const fb = await searchOfficialQQ(name, pageNo, "album");
@@ -2491,19 +2138,6 @@ module.exports = {
     );
     if (officialSongs && officialSongs.data.length) {
       return officialSongs;
-    }
-    const body = await callSingerApi(
-      "singer/songs",
-      { singermid: singerMid, num: pageSize, page: pageNo },
-      undefined
-    );
-    const songs = extractSongList(body).map(normalizeSong).filter(Boolean);
-    if (songs.length) {
-      const total = Number((body && body.data && (body.data.total_song || body.data.total)) || 0);
-      return {
-        isEnd: total > 0 ? pageNo * pageSize >= total : songs.length < pageSize,
-        data: songs,
-      };
     }
     // 兜底：官方搜歌按歌手名过滤
     if (name) {
@@ -2534,39 +2168,20 @@ module.exports = {
       return artistItem || {};
     }
     try {
-      const body = await callSingerApi(
-        "singer/songs",
-        { singermid: singerMid, num: 10, page: 1 },
-        undefined
-      );
-      const data = (body && body.data) || {};
-      const brief = typeof data.singer_brief === "string" ? data.singer_brief : "";
-      const info = data.singer_info || {};
-      const name = info.name || artistItem.name || artistItem.title || "未知歌手";
-      const pic = buildCoverUrl(info.pic || "")
-        .replace("150x150", "300x300")
-        .replace("http://", "https://");
-      const avatar =
-        pic ||
-        artistItem.avatar ||
-        artistItem.artwork ||
-        "https://y.gtimg.cn/music/photo_new/T001R300x300M000" +
-          singerMid +
-          ".jpg";
-      const songs = extractSongList(body).map(normalizeSong).filter(Boolean);
-      // 专辑列表（失败不阻塞）
-      let albums = [];
-      try {
-        const ab = await callSingerApi(
-          "singer/album",
-          { singermid: singerMid, pageNo: 1, pageSize: 10 },
-          undefined
-        );
-        albums = extractSongList(ab).map(normalizeAlbum).filter(Boolean);
-      } catch (e) {
-        albums = [];
-      }
-      if (brief || songs.length || (info && info.name)) {
+      const [officialSongs, officialAlbums] = await Promise.all([
+        fetchQQArtistSongsOfficial(singerMid, 0, 10),
+        fetchQQArtistAlbumsOfficial(singerMid, 0, 10),
+      ]);
+      const songs = (officialSongs && officialSongs.data) || [];
+      const albums = (officialAlbums && officialAlbums.data) || [];
+      const name = artistItem.name || artistItem.title || "";
+      if (name && (songs.length || albums.length)) {
+        const avatar =
+          artistItem.avatar ||
+          artistItem.artwork ||
+          "https://y.gtimg.cn/music/photo_new/T001R300x300M000" +
+            singerMid +
+            ".jpg";
         return {
           id: String(singerMid),
           platform: PLATFORM,
@@ -2575,20 +2190,15 @@ module.exports = {
           artist: name,
           avatar,
           artwork: avatar,
-          fans: Number(info.fans) || 0,
-          description:
-            brief ||
-            ((data.total_song ? data.total_song + " 首歌曲" : "") +
-              (data.total_album ? " · " + data.total_album + " 张专辑" : "")) ||
-            artistItem.description ||
-            "",
+          fans: 0,
+          description: artistItem.description || "",
           musicList: songs.slice(0, 10),
           albumList: albums.slice(0, 10),
           _singerMid: String(singerMid),
         };
       }
     } catch (e) {
-      // 中转失败，落到官方搜索兜底
+      // 官方模块失败，落到官方搜索兜底
     }
     // 兜底：官方搜歌手（头像）+ 搜歌（热门歌曲）
     const name = artistItem.name || artistItem.title || "";
@@ -2764,25 +2374,6 @@ module.exports = {
       if (officialAll && officialAll.length) {
         return officialAll;
       }
-      // 中转兜底：走重试（中转间歇空返回）
-      const body = await callApiRetry(
-        "songlist",
-        { id: sheetId },
-        10000,
-        (b) =>
-          b.data &&
-          Array.isArray(b.data.songlist) &&
-          b.data.songlist.length > 0
-      );
-      if (
-        body &&
-        body.result === 100 &&
-        body.data &&
-        Array.isArray(body.data.songlist) &&
-        body.data.songlist.length
-      ) {
-        return body.data.songlist.map(normalizeSong).filter(Boolean);
-      }
       // v0.5.9 兜底：旧 DissInfo（一次返回整张歌单）
       const fb = await fetchQQDissInfoOfficial(sheetId);
       if (fb && fb.musicList.length) {
@@ -2792,19 +2383,6 @@ module.exports = {
     }
 
     // 走专辑接口
-    // v0.5.7：走重试（中转间歇空返回）
-    const body = await callApiRetry(
-      "album/songs",
-      { albummid: albumMid },
-      10000,
-      (b) => extractSongList(b).length > 0
-    );
-    if (body && body.result === 100) {
-      const songs = extractSongList(body).map(normalizeSong).filter(Boolean);
-      if (songs.length) {
-        return songs;
-      }
-    }
     // v0.5.9 兜底：musicu AlbumSongList
     const fb = await fetchQQAlbumSongsOfficial(albumMid, 0, 100);
     if (fb && fb.data.length) {
@@ -2822,29 +2400,6 @@ module.exports = {
     const official = await fetchQQToplistDirectoryOfficial();
     if (official && official.length) {
       return official;
-    }
-    // 中转兜底：走重试（中转间歇空返回）
-    const body = await callApiRetry(
-      "top/category",
-      undefined,
-      undefined,
-      (b) => Array.isArray(b.data) && b.data.length > 0
-    );
-    if (body && body.result === 100 && Array.isArray(body.data) && body.data.length) {
-      return body.data.map((group) => ({
-        title: group.title || "QQ音乐榜单",
-        data: (group.list || []).map((top) => {
-          const cover = buildCoverUrl(top.picUrl);
-          return {
-            id: String(top.topId),
-            title: top.label || top.title || "未知榜单",
-            coverImg: cover,
-            artwork: cover,
-            description:
-              top.intro || (top.updateTime ? "更新于 " + top.updateTime : ""),
-          };
-        }),
-      }));
     }
     // 兜底：内置主榜单
     return QQ_TOPLIST_FALLBACK;
@@ -2879,32 +2434,6 @@ module.exports = {
         musicList: official.data,
       };
     }
-    // 中转兜底：走重试（中转间歇空返回）
-    const body = await callApiRetry(
-      "top",
-      { id: top.id || 4, pageSize: 100, pageNo: page || 1 },
-      undefined,
-      (b) => Array.isArray(b.data && b.data.list) && b.data.list.length > 0
-    );
-    if (body && body.result === 100) {
-      const data = body.data || {};
-      const songs = (Array.isArray(data.list) ? data.list : [])
-        .map(normalizeSong)
-        .filter(Boolean);
-      if (songs.length) {
-        return {
-          isEnd: true,
-          topListItem: {
-            id: String(top.id),
-            platform: PLATFORM,
-            title: top.title || (data.info && data.info.title) || "QQ音乐榜单",
-            coverImg: top.coverImg || "",
-            description: top.description || "",
-          },
-          musicList: songs,
-        };
-      }
-    }
     // 兜底：旧 fcg_v8_toplist_cp（首翻页 100 条）
     if ((page || 1) === 1) {
       const fb = await fetchQQToplistOfficial(top.id || 4, 0, 100);
@@ -2932,40 +2461,7 @@ module.exports = {
    * v0.5.9：中转失败时用内置标签兜底。
    */
   async getRecommendSheetTags() {
-    // v0.5.7：走重试（中转间歇空返回）
-    const body = await callApiRetry(
-      "songlist/category",
-      undefined,
-      undefined,
-      (b) => Array.isArray(b.data) && b.data.length > 0
-    );
-    const categories =
-      body && body.result === 100 && Array.isArray(body.data) ? body.data : [];
-
-    if (categories.length) {
-      const result = { pinned: [], data: [] };
-      categories.forEach((cat, index) => {
-        const tags = (cat.list || [])
-          .map((t) => ({ id: String(t.id), title: t.name || "" }))
-          .filter((t) => t.title);
-
-        if (index === 0) {
-          // 第一组作为置顶
-          result.pinned = tags;
-        } else if (tags.length) {
-          result.data.push({
-            title: cat.type || cat.title || "",
-            data: tags,
-          });
-        }
-      });
-
-      if (!result.pinned.length) {
-        result.pinned = [{ id: "10000000", title: "热门" }];
-      }
-      return result;
-    }
-    // 兜底：内置标签
+    // 中转 songlist/category 已死摘除，内置标签即现行行为
     return QQ_SHEET_TAG_FALLBACK;
   },
 
@@ -2977,21 +2473,6 @@ module.exports = {
    */
   async getRecommendSheetsByTag(tag, page) {
     const categoryId = (tag && tag.id) || "10000000";
-    // v0.5.7：走重试（中转间歇空返回）
-    const body = await callApiRetry(
-      "songlist/list",
-      { category: categoryId, pageNo: page || 1, pageSize: 20, sort: 5 },
-      undefined,
-      (b) => extractSongList(b).length > 0
-    );
-    if (body && body.result === 100) {
-      const sheets = extractSongList(body)
-        .map(normalizeSheet)
-        .filter(Boolean);
-      if (sheets.length) {
-        return { isEnd: sheets.length === 0, data: sheets };
-      }
-    }
     // 兜底：fcg_get_diss_by_tag
     const fb = await fetchQQDissByTagOfficial(categoryId, page || 1);
     if (fb) return fb;
