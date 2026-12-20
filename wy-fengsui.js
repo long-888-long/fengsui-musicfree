@@ -1,11 +1,11 @@
 /**
- * wy-fengsui.js — 风誰·网易云 插件 v0.4.0
+ * wy-fengsui.js — 风誰·网易云 插件 v0.4.1
  * 风誰制作，仅供个人使用。二开自 Z·网易云原版（wenshao 原作，
  * Super Z 反编译），原作者致谢保留。74520 解析兜底为第三方服务，
  * 作者 Yuyyy（https://linux.do/t/topic/3218803）。
  * 变更历史见仓库 CHANGELOG.md。公共层（竞速/冷却/缓存/74520/试听
  * 黑名单）由 shared/ 构建注入，模板见 wy-fengsui.template.js。
- * v0.4.0（2026-12-20）：瘦身试点，只动结构不动行为。
+ * v0.4.1（2026-12-21）：新增官方 weapi 播放腿（海棠下线补位）。
  */
 
 const axios = require("axios");
@@ -489,6 +489,97 @@ async function resolveHaitangUrl(song, quality, headers) {
 }
 
 /**
+ * 官方 weapi 腿（v0.4.1）：海棠网易端点下线后补的不依赖第三方的官方腿。
+ * POST music.163.com/weapi/song/enhance/player/url/v1，params 为
+ * AES-128-CBC 两次加密（固定 presetKey + 固定 secKey 同值，沙箱
+ * crypto-js），encSecKey 为 RSA(反转 secKey) 预计算常量（公开
+ * 客户端手法，xiage 同路）。匿名出免费歌整首，VIP 回试听信息或
+ * 空 URL——试听门禁照旧：freeTrialInfo 非空、空 URL、体积折算
+ * 不足一律拒，落 74520。机房/境外 IP 官方常回空 URL（地区限制），
+ * 手机住宅 IP 为准；失败静默返回 null，不阻塞竞速。
+ */
+const WEAPI_LEVEL = {
+  low: ["standard", "mp3"],
+  standard: ["higher", "mp3"],
+  high: ["exhigh", "mp3"],
+  super: ["lossless", "flac"],
+};
+const WEAPI_PRESET = "0CoJUm6Qyw8W8jud";
+const WEAPI_IV = "0102030405060708";
+const WEAPI_ENC_SEC_KEY =
+  "bf50d0bcf56833b06d8d1219496a452a1d860fd58a14c0aafba3e770104ca77dc6856cb310ed3309039e6865081be4ddc2df52663373b20b70ac25b4d0c6ca466daef6b50174e93536e2d580c49e70649ad1936584899e85722eb83ceddfb4f56c1172fca5e60592d0e6ee3e8e02be1fe6e53f285b0389162d8e6ddc553857cd";
+let _cryptoJs = null;
+function weapiAes(text) {
+  if (!_cryptoJs) _cryptoJs = require("crypto-js");
+  const enc = (t) =>
+    _cryptoJs.AES.encrypt(
+      _cryptoJs.enc.Utf8.parse(t),
+      _cryptoJs.enc.Utf8.parse(WEAPI_PRESET),
+      {
+        iv: _cryptoJs.enc.Utf8.parse(WEAPI_IV),
+        mode: _cryptoJs.mode.CBC,
+        padding: _cryptoJs.pad.Pkcs7,
+      }
+    ).toString();
+  return enc(enc(text));
+}
+
+async function resolveWeapiUrl(song, quality, headers) {
+  if (legCooling("weapi")) return null;
+  const songId = song._songId || song.id;
+  const [level, encodeType] = WEAPI_LEVEL[quality] || WEAPI_LEVEL.high;
+  try {
+    const payload = JSON.stringify({
+      ids: "[" + songId + "]",
+      level,
+      encodeType,
+      csrf_token: "",
+    });
+    const body =
+      "params=" +
+      encodeURIComponent(weapiAes(payload)) +
+      "&encSecKey=" +
+      encodeURIComponent(WEAPI_ENC_SEC_KEY);
+    const response = await axios.post(
+      "https://music.163.com/weapi/song/enhance/player/url/v1?csrf_token=",
+      body,
+      {
+        timeout: 5000,
+        headers: {
+          Referer: "https://music.163.com/",
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+          "Content-Type": "application/x-www-form-urlencoded",
+          Cookie: "os=pc; appver=2.9.7",
+        },
+      }
+    );
+    const d =
+      response.data && response.data.data && response.data.data[0];
+    if (!d || !d.url) return null;
+    if (d.freeTrialInfo) return null; // VIP 试听，拒，落 74520
+    const url = String(d.url).replace(/^http:\/\//i, "https://");
+    if (isTrialAudioUrl(url)) return null;
+    // 体积验真：官方给 size+br，按时长折算 <0.6×期望判试听拒掉
+    const dur = Number(song.duration) || 0;
+    const size = Number(d.size) || 0;
+    const br = Number(d.br) || 0;
+    if (size > 0) {
+      if (!passesSizeFloor(size, dur)) return null;
+      if (dur > 0 && br > 0 && size < ((dur * br) / 8) * 0.6) return null;
+    }
+    const res = { url, headers };
+    const aq = brToQuality(br);
+    if (aq && Q_RANK[aq] < (Q_RANK[quality] ?? 2)) res.quality = aq;
+    return res;
+  } catch (e) {
+    if (httpStatusOf(e) === 429) coolLeg("weapi");
+    return null;
+  }
+}
+
+/**
  * 播放腿竞速（T1）：多条腿并行，第一条带有效 URL 的胜出；全局 deadline
  * 内都没胜出返回 null。失败/空腿不阻塞其它腿。
  * @param {Array<Promise<object|null>>} legs 每条腿返回 {url, headers} 或 null
@@ -732,7 +823,8 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
           author: (extra && extra.author) || "",
           for_play: true,
         };
-        if (extra && extra.mediaMid) body.media_mid = extra.mediaMid;
+        // media_mid 必须是真 strMediaMid，等于 song_id 的是 songmid 冒充，不传（QQ 0.8.4 修复点）
+        if (extra && extra.mediaMid && extra.mediaMid !== String(songId)) body.media_mid = extra.mediaMid;
         const res = await axios.post(DL74520_RESOLVE, body, { timeout: 6000, headers: await dl74520Headers(false) });
         const d = res && res.data;
         const inner = (d && d.data) || {};
@@ -768,7 +860,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.4.0",
+  version: "0.4.1",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
@@ -977,12 +1069,13 @@ module.exports = {
       // 无账号时 dl74520Login 直接返回 false，不发请求、不阻塞。
       dl74520Login().catch(() => {});
 
-      // T1 腿 A：海棠立即开火（v0.3.4 替中转），验过是整首才算胜出
+      // T1 腿 A：官方 weapi + 海棠立即开火（v0.4.1 官方腿补海棠下线），
+      // 验过是整首才算胜出；免费歌官方先出，VIP 官方回空落 74520。
+      const weapiLeg = resolveWeapiUrl(song, quality, headers);
       const haitangLeg = resolveHaitangUrl(song, quality, headers);
 
-      // T1 腿 B：74520 解析，700ms hedge——海棠若快速回整首则不触发。
-      // v0.3.6 自动版：海棠连续 404>=2（端点已死）时 hedge=0 立即
-      // 开火；海棠提前回空也立即触发，不干等 hedge 剩余时间。
+      // T1 腿 B：74520 解析，500ms hedge——官方/海棠快速回整首则不
+      // 触发；两腿都提前回空也立即触发，不干等 hedge 剩余时间。
       let hedgeTimer = null;
       let dlFired = false;
       const dlLeg = new Promise((resolve) => {
@@ -1000,14 +1093,14 @@ module.exports = {
             resolve(null);
           }
         };
-        hedgeTimer = setTimeout(fireDl, haitang404Streak >= 2 ? 0 : 700);
-        haitangLeg.then((r) => {
-          if (!r) fireDl();
+        hedgeTimer = setTimeout(fireDl, 500);
+        Promise.all([weapiLeg, haitangLeg]).then(([w, h]) => {
+          if (!w && !h) fireDl();
         });
       });
 
       // T1：第一条验过是整首的胜出；全局 deadline 12s
-      const winner = await raceMediaLegs([haitangLeg, dlLeg], 12000);
+      const winner = await raceMediaLegs([weapiLeg, haitangLeg, dlLeg], 12000);
       if (hedgeTimer) clearTimeout(hedgeTimer);
       if (winner && winner.url) {
         setCachedMediaUrl(cacheKey, winner);
