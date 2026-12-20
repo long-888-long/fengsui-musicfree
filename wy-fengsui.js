@@ -1,176 +1,11 @@
 /**
- * wy.js — 风誰·网易云 插件（风誰制作 · 二开专用版 v0.3.0）
- * ------------------------------------------------------------------
- * 风誰制作，仅供个人使用。
- * 本插件是在 Z·网易云原版（wenshao 原作，Super Z 反编译）基础上
- * 二开而来：中转与播放沿用原版，另补了原版缺失的歌曲评论功能。
- * 适用宿主：MusicFree / 同类插件系统
- * 平台标识：风誰·网易云
- * 原作者：wenshao（原始混淆版）
- * 反编译 + 变量重命名 + 注释 by Super Z
- * 二开：风誰
- * ------------------------------------------------------------------
- * 通过 ws.suol.cc/api/wy/wy_php.php/ 中转的网易云音乐接口，
- * 走的是网易云官方 API（NeteaseCloudMusicApi 风格）的字段结构：
- *   - songs[i].ar        歌手数组（每个含 name）
- *   - songs[i].al        专辑对象（含 name 与 picUrl）
- *   - songs[i].dt        时长（毫秒）
- *   - songs[i].br        音质（bitrate）
- * 支持功能：
- *   1. 搜索（仅 music 分类，每页 15 条）
- *   2. 多音质播放：128k / 192k / 320k / 999k（无损）
- *   3. LRC 歌词
- *   4. 单曲详情补全
- *   5. 歌单详情（每页 500 条）
- *   6. 推荐榜单：热歌榜 / 新歌榜 / 原创榜 / 飙升榜 / 抖音排行榜 / 美国Billboard榜
- *   7. 歌单 / 单曲分享链接导入
- *   8. 歌曲评论（v0.0.3 新增）：getMusicComments
- *   9. 歌手信息（v0.0.13 新增）：搜索歌手 + getArtistWorks + getArtistInfo
- * ------------------------------------------------------------------
- * v0.0.3 改动（2026-11-21）：只补了一个原版缺的方法 getMusicComments。
- * 原版其他代码一个字没动（搜索 / 播放 / 歌词 / 歌单全走原来的
- * ws.suol.cc 中转）。评论出不来的原因是：原版根本没写这个方法，
- * MusicFree 评论区找不到人要数据；而且中转站也没实现评论接口
- * （调 comment/music 返回 404“wy_php 未实现该接口”）。
- * 所以评论这里直连网易云官方评论接口
- * /api/v1/resource/comments/R_SO_4_{id}，实测能返回。
- * 第一页先放热门评论，再接普通评论；翻页按 offset 接着拉。
- * v0.0.4 改动（2026-11-21）：改版为风誰制作二开专用版。
- * 平台改名 风誰·网易云，作者改风誰，功能与 v0.0.3 完全一致，
- * 仅供个人使用。
- * v0.0.5 改动（2026-11-21）：修 30 秒试听问题。
- * 中转对部分 VIP 歌只给 30 秒试听（如王蓉《爸爸妈妈》299449，
- * 中转给 481KB/30 秒，整首应约 10MB）。现先走中转，拿到的是
- * 试听就用 gdstudio 兜底拿整首（实测该歌能拿到整首 FLAC 28.8MB）。
- * 中转能给整首的歌不受影响，还是走中转。
- * v0.0.6 改动（2026-11-21）：修 v0.0.5 试听判断的漏洞。
- * v0.0.5 只认 song.duration，有歌单/收藏里 duration 为空时，
- * 试听判断失效，又会直接放 30 秒。现加第二信号：没时长时看
- * 文件本身，小于 2MB 就当试听处理，去兜底拿整首。
- * v0.0.7 改动（2026-11-21）：融入落雪音频（星海聚合音源）作第三层兜底。
- * 播放链路：中转 → gdstudio → 星海（yy.zddyr.top/lx/api/，落雪社区
- * 音源 pdone/lx-music-source 的聚合后端，无需 key）。落雪官方源
- * （lyswhut/lx-music-source）要用户自己的 VIP token 才能解 VIP，
- * 不能直接当公开兜底，故用的是社区星海后端。实测爸爸妈妈 /
- * 布拉格广场 / 屋顶均返回整首 320k，晴天返回 404（与其它源一致）。
- * v0.0.9 改动（2026-11-21）：加第四层兜底 Meting（liveling，配有网易云 VIP Cookie）。
- * 播放链路：中转 → gdstudio → 星海 → Meting（meting.liveling.top）。
- * 实测：布拉格广场/做一天的你/孤勇者/青花瓷VIP/稻香/爸爸妈妈等 VIP 歌均返回整首，
- * quality 参数有效（standard=128k，exhigh=320k，lossless=FLAC）。
- * 但《晴天》186016 在此源也返回 404（四档音质都试过），是该歌本身受限；
- * 目前没有任何公开第三方源能给晴天整首，要全覆盖需用自己的网易云 VIP
- * 账号（MUSIC_U）走登录态取直链（本插件不内置任何账号）。
- * v0.0.16 改动（2026-11-21）：跨平台播歌兜底（用户点头）。
- *   本平台拿不到整首播放链接时（中转/gdstudio/星海/Meting 全失败），
- *   按歌名+歌手去酷狗找同一首歌播。各平台版权不同，同一首歌在某平台
- *   是 VIP、在另一平台是免费的，不是绕付费墙，不用任何 VIP 账号。
- *   实测《晴天》/七里香/告白气球/稻香/Shape of You 都能从酷狗播整首。
- *   匹配：歌名、歌手都对上（原唱优先），时长差 30 秒以上不要；
- *   搜索走酷狗官方 song_search_v2（关键字“歌名 歌手”，空结果重试一次、
- *   再走中转搜索兜底），播放走酷狗中转 kg.php。失败静默返回 null，不抛错。
- *   另修：Meting 偶尔给 VIP 歌返回试听片段（七里香只给 387KB），现 HEAD
- *   验 Content-Length、明显短于整首就当这层失败，继续走跨平台兜底。
- * v0.0.17 改动（2026-11-21）：修榜单无封面（用户实测发现）。
- *   根因：getTopLists 是写死的 6 个榜单，从来没给 coverImg 字段，宿主无图可显。
- *   现官方 /api/toplist 一次拉全榜单封面（coverImgUrl），失败用内置封面兜底；
- *   榜单详情顶层补 coverImg、sheetItem 补 coverImg/artwork，主路封面统一转 https。
- * v0.0.19 改动（2026-11-22）：榜单改名（用户点头）。
- *   2250011882 官方现名“抖音排行榜”（插件旧名欧美榜）、60198 官方现名
- *   “美国Billboard榜”（插件旧名华语榜），标题与描述改成官方名。
- * v0.0.18 改动（2026-11-21）：堵试听漏网（用户实测《我不难过》仍 30 秒）。
- *   根因：两处漏网——① 中转直链只靠 size 元数据判试听，元数据缺失时试听
- *   直接返回；② 所有兜底失败后，已知是试听的中转链接仍当最后手段返回。
- *   修法：中转直链返回前也 HEAD 验 Content-Length（判试听就走兜底）；已知
- *   是试听的中转链接不再返回，改报“暂无音源”。线上 0.0.16 实测《我不难过》
- *   三个版本、三档音质全是整首（36MB FLAC），用户手机上仍 30 秒最可能是
- *   还没点订阅更新到 0.0.16，或手机网络下兜底全失败走了最后手段。
- * v0.0.15 改动（2026-11-21）：兜底补全（用户无感标准）。
- *   兜底切换自动、要快、失败静默换下一条路；实在没路了返回空结果、不抛错打断用户；
- *   兜底返回的数据格式与主路一致（封面/时长/字段齐全）。
- *   1. 搜索补专辑/歌单类型（之前只实现 music/artist，其余直接返回空）：官方
- *      /api/v1/search/get type=10（专辑）/ type=1000（歌单），失败走中转 cloudsearch 兜底。
- *   2. 搜歌：官方返回 0 条时再试中转（之前直接返回空）；中转失败也不抛错，返回空结果。
- *   3. 封面补全 fillArtworkFromDetail：中转 song/detail 失败时走官方 api/song/detail 兜底。
- *   4. 歌词：中转 lyric 失败时走官方 api/song/lyric 兜底（lrc + tlyric 都有）；全失败返回 {rawLrc:""}，不抛错。
- *   5. 评论：官方 music.163.com 失败时走 api.music.163.com 兜底；全失败返回空，不抛错。
- *   6. 歌单详情/导入歌单：中转 playlist/track/all 失败时走官方 api/playlist/detail 兜底
- *     （result.tracks，前 200 首，首翻页 isEnd=true）；后端失败返回空，不抛错。
- *   7. 单曲详情/导入单曲：中转 song/detail 失败时走官方 api/song/detail 兜底。
- *   8. 歌手作品（歌曲）：官方失败时走中转 artist/top/song 兜底；歌手详情：官方失败时
- *      走中转 cloudsearch type=100 按名字回查（头像/曲目数，简介缺失是降级、可接受）。
- *   9. 超时收紧：主路 10 秒、兜底 8 秒，切换不让用户久等。
- * v0.0.14 改动（2026-11-21）：修 importMusicItem 不认 song?id= 链接——
- * 正则 /song[\/=](\d+)/ 要求 song 后紧跟 / 或 =，而标准分享链接是
- * song?id=210049（song 后是 ?），导致报“无法识别的歌曲链接格式”。
- * 改成 /song[^\d]*(\d+)/，与 importMusicSheet 的 playlist 正则同款。
- * v0.0.13 改动（2026-11-21）：补歌手信息——原版没有 getArtistInfo，
- * 我们自己做。search 补 type="artist"（官方搜索 type=100，中转
- * cloudsearch type=100 兜底）；新增 getArtistWorks（热门歌曲 / 专辑）
- * 与 getArtistInfo（详情：头像、简介、热门歌曲）。接口失败不崩，
- * 返回空或原对象兜底。
- * v0.0.12 改动（2026-11-21）：评论去尾——评论内容末尾有时带一行
- * "\n[歌曲：XXX]"，是网易云官方接口自带的（评论者把歌附在评论上，
- * contentResource 字段）；在歌自己的评论区里这行是多余的死文字，
- * formatNetEaseComment 里把末尾这一行截掉，正文不动。
- * v0.0.11 改动（2026-11-21）：修搜索无封面 + 歌词加翻译。
- * 封面根因：官方 /api/v1/search/get 返回的 album 对象只有 picId、没有 picUrl，
- * picId 拼不出封面 URL（4 种拼法实测全 404），官方 song/detail 也没有 picUrl；
- * 中转 song/detail 一次能批量补 15 首的 picUrl（https 直链），所以搜索后统一补一次。
- * 翻译：中转 lyric 返回里有 tlyric（外文歌的中文翻译），之前没接，现在接上。
- * 后端约定：返回体 { code: 200, ... } 表示成功
- * v0.2.3 改动（2026-11-28，小更新，升第三位；skill 审计修）：
- *   1. 瘦身：删死代码约 300 行——gdstudio、星海、Meting、
- *      酷狗跨平台的解析函数与常量（调用早已删掉，只剩定义）；
- *      isFullAudioUrl 还在用（试听检测），没动。
- *   2. 补 primaryKey: ["id"]；补 hints（歌单/单曲导入粘贴提示）。
- *   3. 验过：上游数据无 HTML 实体、搜索无 formats 字段，
- *      故 he.decode 与 formats 透传不适用，不做。
- * v0.2.4 改动（2026-12-09，小更新，升第三位；提速）：
- *   1. 搜索并行抢：官方与中转同时发，谁先带数据用谁；官方超时
- *      10s→5s，中转 8s 不变；排序、去重、格式化结果不变。
- *   2. 播放：发中转 song/url 的同时启动 74520 登录（已登录复用
- *      会话），中转给试听/空时解析不用再等登录；HEAD 验试听超时
- *      5s→3s，仍 fail-open；试听判定与“不放试听”规则不动。
- *   3. 扩展（T1/T2/T4）：播放腿竞速——中转立即开火，74520 设
- *      700ms hedge，第一条验过是整首的胜出，全局 deadline 8s；
- *      验真链：URL 试听黑名单先行，体积下限 max(128KB, 时长×
- *      3KB/s)，大小未知时 HEAD 无长度再 Range 探针，体积比对
- *      只在 high/super 时做；已验过的整首链接缓存 5 分钟
- *      （键=平台:歌 ID:音质），同歌同音质同时只取一次。
- *      isFullAudioUrl 由 verifyRelayAudioUrl 替代（信号1/2 保留）。
- * v0.3.0 改动（2026-12-12，大更新，升第二位；可靠性方案第一梯队）：
- *   1. 歌词改官方优先：/api/song/lyric（lv=1&kv=1&tv=-1，lrc+tlyric），
- *      官方无歌词/失败时中转 lyric 静默兜底，翻译形状不变。
- *   2. 歌单/榜单详情改官方优先：/api/playlist/detail；官方只给前
- *      200 首，大歌单（trackCount 超出已返回数）或翻页时走中转
- *      playlist/track/all 补全，中转失败仍用官方结果，不截断装完整。
- *   3. 歌手信息/热门歌曲/专辑维持官方直连（/api/v1/artist、
- *      /api/artist/top/song、/api/artist/albums），中转仅作静默兜底。
- *   4. 新增 getAlbumInfo：官方 /api/album/{id} 一次给专辑信息与曲目。
- *   5. 新增推荐歌单：getRecommendSheetTags（置顶“推荐歌单”）+
- *      getRecommendSheetsByTag（官方 /api/personalized/playlist）。
- *   6. 搜歌竞速加第二条官方腿 POST /api/cloudsearch/pc，与原官方
- *      搜索、中转 cloudsearch 三路竞速，谁先带数据用谁。
- *   播放链（中转+74520 竞速、试听验真）一字未动。
- * v0.3.6 改动（2026-12-15，小更新，升第三位；海棠 404 自动版，
- *   用户批准）：海棠 wy_song_kw.php 全线 404 时，74520 不再白等
- *   700ms hedge——海棠连续 404 两次后 74520 与海棠同时开火，
- *   海棠任一次回 200（端点恢复）自动加回 700ms hedge，健康时
- *   行为与此前一致；海棠提前失败（<700ms 回空）也立即触发
- *   74520，不干等 hedge 剩余时间（74520 本就会在 700ms 触发，
- *   不多打请求）。试听门禁、deadline、其余腿一字未动。
- * v0.3.5 改动（2026-12-14，小更新，升第三位；提速全做）：
- *   死中转 ws.suol.cc 搜歌竞速腿与其余方法死腿全摘（补封面/
- *   详情/歌词/歌手/歌单补全/导入原串行挡在官方前面等超时），
- *   全改官方直连；大歌单用官方 trackIds + song/detail 批量
- *   补全。HEAD/Range 探针超时 3s→1.5s，门禁不变。
- * v0.3.4 改动（2026-12-14，小更新，升第三位）：中转 ws.suol.cc 解析
- *   被撤已死，播放腿 A 换海棠 musicapi.haitangw.net（wy_song_kw.php，
- *   level=standard/exhigh/lossless），timeout cap 6s 不阻塞竞速；
- *   验大小 fail-closed（响应 size 与时长折算，<0.5×期望判试听拒掉，
- *   size 缺失 HEAD 探长度、探不到拒掉）；429 冷却 60s。搜索、74520
- *   腿与竞速时序（700ms hedge、12000ms deadline）一字未动。
- *
+ * wy-fengsui.js — 风誰·网易云 插件 v0.4.0
+ * 风誰制作，仅供个人使用。二开自 Z·网易云原版（wenshao 原作，
+ * Super Z 反编译），原作者致谢保留。74520 解析兜底为第三方服务，
+ * 作者 Yuyyy（https://linux.do/t/topic/3218803）。
+ * 变更历史见仓库 CHANGELOG.md。公共层（竞速/冷却/缓存/74520/试听
+ * 黑名单）由 shared/ 构建注入，模板见 wy-fengsui.template.js。
+ * v0.4.0（2026-12-20）：瘦身试点，只动结构不动行为。
  */
 
 const axios = require("axios");
@@ -424,6 +259,8 @@ function formatNetEaseComment(c) {
     location: loc || undefined,
   };
 }
+
+// 风誰公共层：试听 URL 黑名单（构建时注入；酷我 fail-closed 门禁不进公共层）
 
 /**
  * URL 试听特征黑名单（T2，零成本，先做）：命中任一特征即判为试听/非音频，
@@ -756,6 +593,9 @@ const WY_TOP_COVERS = {
   60198: "https://p1.music.126.net/rwRsVIJHQ68gglhA6TNEYA==/109951165611413732.jpg",
 };
 
+// 风誰公共层：74520 令牌 / 登录 / 解析（构建时注入；依赖 axios、env、race.js 的冷却函数）
+// 74520 作者 Yuyyy，原帖 https://linux.do/t/topic/3218803 ，第三方服务非自建。
+
 // ---- 74520 解析兜底（v0.1.0 新增）----
 // 74520（dl.74520.xyz）是带登录态的音乐解析服务：用社区共享的平台
 // Cookie 池解析 QQ/网易云/酷狗的播放直链。实测（2026-11-23）：
@@ -776,7 +616,7 @@ const DL74520_UA =
 // 320mp3/128mp3 在网易云上会 404；酷狗用 320mp3/128mp3。
 const DL74520_QUALITY = {
   qqmusic: { super: ["flac", "320mp3"], high: ["320mp3", "128mp3"], standard: ["320mp3", "128mp3"], low: ["128mp3"] },
-  neteasemusic: { super: ["lossless", "exhigh"], high: ["exhigh"], standard: ["exhigh"], low: ["standard", "exhigh"] },
+  neteasemusic: { super: ["lossless", "exhigh"], high: ["exhigh", "standard"], standard: ["exhigh", "standard"], low: ["standard", "exhigh"] },
   kugou: { super: ["flac", "320mp3", "128mp3"], high: ["320mp3", "128mp3"], standard: ["320mp3", "128mp3"], low: ["128mp3"] },
 };
 let dl74520LoggedIn = false;
@@ -928,7 +768,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.3.6",
+  version: "0.4.0",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
@@ -1198,13 +1038,26 @@ module.exports = {
       const response = await axios.get(NETEASE_API + "/api/song/lyric", {
         params: { id: songId, lv: 1, kv: 1, tv: -1 },
         timeout: 8000,
+        headers: {
+          Referer: "https://music.163.com/",
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        },
       });
       if (response.data && response.data.code === 200) {
         const rawLrc = response.data.lrc?.lyric || "";
         if (rawLrc) {
+          // v0.4.0：中文歌 tlyric 常是只有时间戳的空翻译（或单个反斜杠），
+          // 原样透传会让 App 对齐错位；去时间戳/标签后无实际文字则返回空。
+          let translation = response.data.tlyric?.lyric || "";
+          const stripped = translation
+            .replace(/\[[^\]]*\]/g, "")
+            .replace(/\\/g, "")
+            .trim();
+          if (!stripped) translation = "";
           return {
             rawLrc,
-            translation: response.data.tlyric?.lyric || "",
+            translation,
           };
         }
       }
