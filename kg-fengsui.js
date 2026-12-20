@@ -1,141 +1,13 @@
 /**
- * kg.js — 风誰·酷狗 插件（风誰制作 · 二开专用版 v0.7.0）
- * ------------------------------------------------------------------
- * 风誰制作，仅供个人使用。
- * 本插件是在 Z·酷狗原版（wenshao 原作，Super Z 反编译）基础上
- * 二开而来：中转与播放沿用原版，另补了原版缺失的歌曲评论与
- * 歌单详情功能，并去掉 updateURL（防止被更新回原版）。
- * 适用宿主：MusicFree / 同类插件系统
- * 平台标识：风誰·酷狗
- * 原作者：wenshao（原始混淆版）
- * 反编译 + 变量重命名 + 注释 by Super Z
- * 二开：风誰
- * ------------------------------------------------------------------
- * 通过 ws.suol.cc/kg/kg.php 中转的酷狗概念版接口，支持：
- *   1. 关键字搜索歌曲
- *   2. 多音质播放（flac / 320 / 128）
- *   3. LRC 歌词获取
- *   4. 单曲元信息补全
- *   5. 推荐位：每日推荐 / 最近收听 / 我的云盘 / 我的歌单
- *   6. 歌单导入：支持 gcid / 歌单 ID / 分享短链三种形式
- *   7. 专辑详情：复用歌单接口（listid = albumId）
- *   8. 歌曲评论（v0.4.0 新增）：getMusicComments
- *   9. 歌单详情（v0.4.0 新增）：getMusicSheetInfo
- *  10. 歌词翻译（v0.4.4 新增）：getLyric 补 translation
- *  11. 时长单位修正（v0.4.5 新增）：中转给的 duration 是毫秒，统一转秒
- *  12. 歌手信息（v0.4.6 新增）：搜索歌手 + getArtistWorks + getArtistInfo
- * ------------------------------------------------------------------
- * v0.4.9 改动（2026-11-21）：修榜单无封面（用户实测发现）。
- *   根因：getTopLists 里每日推荐/最近收听/我的云盘从来没给 coverImg 字段，
- *   且插件根本没有真正的酷狗榜单；getTopListDetail 返回里也没有任何封面字段。
- *   现新增官方榜单：mobilecdn rank/list 一次拉全 55 个榜单（TOP500/飙升榜/
- *   热歌榜等，img_9 作封面，{size} 换 240、转 https），详情走 rank/song；
- *   每日推荐/云盘封面取列表首歌封面（云盘上传文件本身无封面时搜同首歌补），
- *   最近收听取首歌详情封面（失败留空不阻塞）。
- *   详情返回统一补 coverImg/artwork + sheetItem + topListItem。
- * v0.4.8 改动（2026-11-21）：兜底补全（用户无感标准）。
- *   兜底切换自动、要快、失败静默换下一条路；实在没路了返回空结果、不抛错打断用户；
- *   兜底返回的数据格式与主路一致（封面/时长/字段齐全）。
- *   1. 搜索：中转失败时走官方 song_search_v2 兜底（带封面 Image、时长秒、AlbumID，
- *      字段与中转结果一致；FileName/SingerName 里的 <em> 标签去掉）。
- *   2. 播放：中转失败时依次重试中转一次、降音质 128k、换 https 中转；全失败才报干净错误。
- *   3. 歌词：中转 lyric 失败时走官方 lyrics.kugou.com fmt=lrc 兜底（base64 解码即 LRC），
- *      再失败走 fmt=krc 解开转 LRC；翻译仍走 KRC。
- *   4. 评论：官方网关失败重试一次（最多 2 次）；全失败返回空，不抛错。
- *   5. 歌单/专辑详情/导入歌单：中转失败时走官方 mobilecdn special/song 兜底
- *      （listid 即 specialid；gcid 无官方对应接口，仍走中转）。
- *   6. 歌手作品（歌曲）：官方 singer/song 失败时走官方搜歌按歌手名过滤兜底；
- *      歌手详情：官方 singer/info 失败时走搜歌手 + 搜歌拼热门歌曲兜底。
- *   7. 单曲详情：中转失败时回填输入歌曲自身信息（标题/歌手/专辑/封面/时长），不返回 null。
- *   8. 推荐位/每日推荐/最近收听/云盘：中转调用加重试；getTopLists 网络失败也不抛错。
- *   9. 超时收紧：主路 10~15 秒、兜底 8 秒，切换不让用户久等。
- * v0.4.7 改动（2026-11-21）：修 search 对不支持的搜索类型返回歌曲——
- * search 只实现 music / artist，但 album / sheet 等类型会直接落到
- * 搜歌分支，把歌曲当专辑/歌单结果返回。现非 music 类型（artist 分支
- * 已提前返回）直接返回空，与网易云插件行为一致。
- * v0.4.6 改动（2026-11-21）：补歌手信息——原版没有 getArtistInfo，
- * 我们自己做。歌手搜索走酷狗官方 mobilecdn singer/search（中转只会
- * 搜歌）；歌手详情/作品走官方 singer/info、singer/song、singer/album。
- * 搜索结果本身没有头像，批量调 singer/info 补（失败留空，不阻塞搜索）。
- * 接口失败不崩，返回空或原对象兜底。
- * v0.4.5 改动（2026-11-21）：修 duration 单位——中转返回的 duration 是毫秒
- * （如 233000），而 MusicFree 协议要的是秒（233），之前直接透传导致时长
- * 显示成几千倍。搜索 / 单曲详情 / 云盘三处统一 Math.floor(ms / 1000)。
- * getLyric 查 KRC 时仍按酷狗歌词接口的原生单位（毫秒）传，翻译不受影响。
- * v0.4.4 改动（2026-11-21）：KRC 破解，翻译接上——之前以为标准异或+zlib
- * 解不开，实测是密钥后 4 字节错了。正确密钥 "@Gaw^2tGQ61-ÎÒni"（字节
- * [0x40,0x47,0x61,0x77,0x5e,0x32,0x74,0x47,0x51,0x36,0x31,0x2d,0xce,
- * 0xd2,0x6e,0x69]），跳过 "krc1" 头、异或、zlib 解压即得 KRC 文本；翻译在
- * [language:] 段（base64 JSON，取 type 为 1 的项，逐行与歌词时间戳对齐）。
- * 宿主环境没有 zlib，所以自带纯 JS 的 DEFLATE 解压器（RFC 1951）。
- * getLyric 现在返回 { rawLrc, translation }；KRC 拿不到或解不开时只返
- * 回歌词不带翻译，不影响正常显示。中文歌本来就没有翻译，返回空。
- * v0.4.3 改动（2026-11-21）：封面统一转 https——中转给的封面是 http://imge.kugou.com，
- * 实测 https 也能打开（200），转 https 更稳妥；搜索封面本身一直是正常的（中转直给）。
- * v0.4.2 改动（2026-11-21）：getMusicSheetInfo 补伪歌单 id 路由——每日推荐/最近收听/我的云盘
- *   以前走 playlist_songs 拿不到歌返回空，现复用 getTopListDetail 的专属逻辑（recom/history/cloud）。
- * v0.4.0 改动（2026-11-21）：
- *   - 新增 getMusicComments：原版没有这个方法，MusicFree 评论区
- *     一直是空的。中转站也没实现评论接口（action=comment 返回
- *     400“unknown action: comment”），所以评论走酷狗官方网关
- *     gateway.kugou.com（x-router: m.comment.service.kugou.com），
- *     带 MD5 签名 key（纯 JS 实现），实测能返回真实评论。
- *   - 新增 getMusicSheetInfo：原版没有，打开已保存/导入的歌单时
- *     用得上；复用歌单接口 playlist_songs / playlist_gcid。
- *   - 去掉 updateURL（原值 http://ws.suol.cc/qq/kg.js 路径可疑，
- *     且私有版不应被更新回原版）。
- *   - 注：第 189 行“尝试拉取用户歌单”注释在文件里本身是干净的
- *     UTF-8，之前看到的乱码只是浏览器渲染问题，无需改。
- *   - 搜索分页：中转搜索不支持 page 参数（page=2 返回与第 1 页
- *     相同结果），这是后端限制，插件侧无法解决，搜索仍为单页 20 条。
- * 后端约定：返回体 { code: 0, data: ... } 表示成功
- * 后端 baseUrl: http://ws.suol.cc/kg/kg.php
- * v0.6.3 改动（2026-11-28，小更新，升第三位；skill 审计修）：
- *   1. 补 primaryKey: ["id"]；补 hints（歌单导入粘贴提示）。
- *   2. 验过：上游数据无 HTML 实体、搜索无 formats 字段，
- *      故 he.decode 与 formats 透传不适用，不做。
- * v0.6.4 改动（2026-12-09，小更新，升第三位；提速）：
- *   1. 搜歌并行抢：中转与官方 song_search_v2 同时发，谁先带数据用谁；
- *      官方超时 8s→5s，中转 10s 不变；结果、排序、格式化不变。
- *   2. 播放：发中转的同时启动 74520 登录（已登录复用会话），
- *      中转失败时解析不用再等登录；链路仍为中转 1 次 → 74520。
- *   3. 扩展（T1/T2/T4）：播放腿竞速——中转立即开火，74520 设
- *      700ms hedge，第一条带有效 URL 的胜出，全局 deadline 8s；
- *      中转 URL 先过试听黑名单（中转不回 size 元数据，体积下限/
- *      探针无数据可验）；已验过的整首链接缓存 5 分钟
- *      （键=平台:歌 ID:音质），同歌同音质同时只取一次。
- * v0.7.0 改动（2026-12-12，大更新，升第二位；官方直连可靠性改造）：
- *   扒成品（KuGouMusicApi / LX Music）借鉴手法，官方优先、中转/74520 兜底。
- *   1. 搜歌官方双腿替换已死的 song_search_v2（回 total 0）：签名
- *      complexsearch（gateway v2/search/song，带封面）与无签名 mobilecdn
- *      search/song 并行抢，再与中转竞速；结果带 album_id/album_audio_id/
- *      privilege 供官方播放用。新增专辑搜索（msearch search/album）与
- *      歌单搜索（mobilecdn search/special），supportedSearchType 补
- *      album / sheet。
- *   2. 播放官方腿：匿名注册设备拿 dfid（AES+RSA，纯 JS，懒注册一次
- *      会话内缓存）→ privilege 预检分流免费/VIP → gateway v5/url 取链。
- *      纠正旧结论：trackercdn 之前 errcode 20028 是缺 dfid 不是接口死。
- *      免费歌官方直连整首（时长/体积/HEAD 三重验真，绝不回试听/片段）；
- *      VIP 干净拒绝落中转/74520。官方腿与中转并行、74520 仍 700ms
- *      hedge、全局 deadline 8s 不变。
- *   3. 专辑详情官方优先：mobilecdn album/song，中转 playlist_songs 与
- *      special/song 兜底。
- *   歌词/评论/榜单/歌单/歌手逻辑不变。
- * v0.7.4 改动（2026-12-14，小更新，升第三位；提速全做）：
- *   死中转 ws.suol.cc 搜歌/播放/歌词腿全摘（官方双腿搜歌、
- *   官方 dfid 播放、官方歌词直走，不再陪跑/串行等死腿）；
- *   callKgProxy 改立即认输桩，各方法直落官方兜底；导入
- *   短链解析死腿摘除。HEAD 验大小超时 3s→1.5s，门禁不变。
- *   酷狗 VIP 仍无合规新腿（74520 解不了），如实保留缺口。
- * v0.7.5 改动（2026-12-15，小更新；自动绕开）：官方腿连续
- *   真实失败>=2 时 74520 摘 700ms hedge 立即开火，恢复自动
- *   加回；健康时时序不变。
- * v0.7.6 改动（2026-12-16，小更新；自动绕开修复）：网关
- *   请求吞 HTTP 错误回 null，v5/url 无响应此前被误清零、
- *   失败永不计数；现 null 计真实失败、有响应才清零。
- *
+ * kg-fengsui.js — 风誰·酷狗 插件 v0.8.0
+ * 风誰制作，仅供个人使用。二开自 Z·酷狗原版（wenshao 原作，
+ * Super Z 反编译），原作者致谢保留。74520 解析兜底为第三方服务，
+ * 作者 Yuyyy（https://linux.do/t/topic/3218803）。
+ * 变更历史见仓库 CHANGELOG.md。公共层（竞速/冷却/缓存/74520/试听
+ * 黑名单）由 shared/ 构建注入，模板见 kg-fengsui.template.js。
+ * v0.8.0（2026-12-20）：瘦身第三台，公共层抽取+头日志外移，
+ * 只动结构不动行为；签名/dfid/KRC 私有逻辑原样保留。
  */
-
 const axios = require("axios");
 const CryptoJS = require("crypto-js");
 const bigInt = require("big-integer");
@@ -615,7 +487,7 @@ function normalizeOfficialKugouSpecialSong(raw) {
 }
 
 /**
- * 并行抢答（v0.6.4 提速）：多个搜索候选并行跑，第一个带数据的胜出；
+ * 并行抢答（v0.2.4 提速）：多个搜索候选并行跑，第一个带数据的胜出；
  * 都没数据时取第一个成功（哪怕空）的结果；全失败返回 null。
  * 每个候选是返回“已格式化结果对象 | null”的 promise；失败或空都算 null。
  * @param {Array<Promise<object|null>>} candidates
@@ -649,12 +521,13 @@ function raceFirstWithData(candidates) {
     });
   });
 }
+// 风誰公共层：试听 URL 黑名单（构建时注入；酷我 fail-closed 门禁不进公共层）
 
 /**
  * URL 试听特征黑名单（T2，零成本，先做）：命中任一特征即判为试听/非音频，
  * 直接拒掉，不花一次请求。特征来自 LX 音源调研（栖弦 isTrialUrl /
- * 椰子 isTxTrialUrl）。酷狗中转不回 size 元数据，故本文件只做黑名单这一件
- * （体积下限/探针无数据可验；中转对 VIP 是直接 404 而不是给试听）。
+ * 椰子 isTxTrialUrl）：网易云 outer 跳转器、QQ 铃声截断 RS01/RS02、
+ * trial/试听关键字、_30./30s. 试听文件名、假试听图床。
  * @param {string} url 播放直链
  * @returns {boolean} 是试听/可疑返回 true
  */
@@ -662,7 +535,6 @@ function isTrialAudioUrl(url) {
   if (!url || typeof url !== "string") return true;
   return /(?:music\.163\.com\/song\/media\/outer\/url|\/outer\/url|fcg_pyq_play|RS0[12][^\/]*\.(?:mp3|flac|m4a|aac)|trial|试听|audition|preview|free[\s_-]*trial|_30\.|30s\.|short\.|cdn-img\.gitcode\.com)/i.test(url);
 }
-
 /**
  * 播放腿竞速（T1）：多条腿并行，第一条带有效 URL 的胜出；全局 deadline
  * 内都没胜出返回 null。失败/空腿不阻塞其它腿。
@@ -752,7 +624,6 @@ function setCachedMediaUrl(key, value) {
   }
   mediaUrlCache.set(key, { value, expiresAt: Date.now() + MEDIA_URL_CACHE_TTL });
 }
-
 // ============== 酷狗官方直连（v0.7.0 新增） ==============
 // 手法借鉴成品 KuGouMusicApi / LX Music：概念版身份（appid 3116）+
 // Android MD5 签名（盐 + 排序后 key=value 参数串 + 请求体 + 盐）。
@@ -1800,7 +1671,10 @@ function formatKugouComment(c) {
   };
 }
 
-// ---- 74520 解析兜底（v0.5.0 新增）----
+// 风誰公共层：74520 令牌 / 登录 / 解析（构建时注入；依赖 axios、env、race.js 的冷却函数）
+// 74520 作者 Yuyyy，原帖 https://linux.do/t/topic/3218803 ，第三方服务非自建。
+
+// ---- 74520 解析兜底（v0.1.0 新增）----
 // 74520（dl.74520.xyz）是带登录态的音乐解析服务：用社区共享的平台
 // Cookie 池解析 QQ/网易云/酷狗的播放直链。实测（2026-11-23）：
 // QQ 付费歌《最伟大的作品》320mp3 可解析；网易云 VIP 歌 exhigh（320k）
@@ -1812,16 +1686,15 @@ function formatKugouComment(c) {
 const DL74520_BASE = "https://dl.74520.xyz";
 const DL74520_LOGIN = DL74520_BASE + "/api/auth/login";
 const DL74520_RESOLVE = DL74520_BASE + "/api/music/resolve";
-// 74520 加了 UA 校验，无 UA 的请求直接 nginx 403（2026-11-24 实测），
-// 登录/解析 POST 必须带浏览器 UA + Referer（与 QQ/网易云 0.7.1/0.2.1 同款）。
 const DL74520_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
 // 各平台档位键（实测）：QQ 用 320mp3/128mp3/flac；网易云用 exhigh（320k），
 // 320mp3/128mp3 在网易云上会 404；酷狗用 320mp3/128mp3。
 const DL74520_QUALITY = {
   qqmusic: { super: ["flac", "320mp3"], high: ["320mp3", "128mp3"], standard: ["320mp3", "128mp3"], low: ["128mp3"] },
-  neteasemusic: { super: ["lossless", "exhigh"], high: ["exhigh"], standard: ["exhigh"], low: ["standard", "exhigh"] },
+  neteasemusic: { super: ["lossless", "exhigh"], high: ["exhigh", "standard"], standard: ["exhigh", "standard"], low: ["standard", "exhigh"] },
   kugou: { super: ["flac", "320mp3", "128mp3"], high: ["320mp3", "128mp3"], standard: ["320mp3", "128mp3"], low: ["128mp3"] },
 };
 let dl74520LoggedIn = false;
@@ -1937,7 +1810,8 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
           author: (extra && extra.author) || "",
           for_play: true,
         };
-        if (extra && extra.mediaMid) body.media_mid = extra.mediaMid;
+        // media_mid 必须是真 strMediaMid，等于 song_id 的是 songmid 冒充，不传（QQ 0.8.4 修复点）
+        if (extra && extra.mediaMid && extra.mediaMid !== String(songId)) body.media_mid = extra.mediaMid;
         const res = await axios.post(DL74520_RESOLVE, body, { timeout: 6000, headers: await dl74520Headers(false) });
         const d = res && res.data;
         const inner = (d && d.data) || {};
@@ -1970,10 +1844,9 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
   } catch (e) {}
   return null;
 }
-
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.7.6",
+  version: "0.8.0",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",

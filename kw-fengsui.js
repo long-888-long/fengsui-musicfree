@@ -1,235 +1,13 @@
 /**
- * kw.js — 风誰·酷我 插件（风誰制作 · 二开专用版 v0.4.2）
- * ------------------------------------------------------------------
- * 风誰制作，仅供个人使用。
- * 本插件是在 Z·酷我原版（wenshao 原作，Super Z 反编译）基础上
- * 二开而来：原版走的老中转 http://ws.suol.cc/kuwo/api 已死
- * （返回 {"detail":"Not Found"}），现改走同一站点的 FreeAPI
- * 上游 https://ws.suol.cc/freeapi/upstream/kuwo/api（搜/播/
- * 歌词/详情四条接口均已实测通过），其余逻辑沿用原版，另修
- * 原版两处缺陷（见下），并去掉 updateURL（防止被更新回原版）。
- * 适用宿主：MusicFree / 同类插件系统
- * 平台标识：风誰·酷我
- * 原作者：wenshao（原始混淆版）
- * 反编译 + 变量重命名 + 注释 by Super Z
- * 二开：风誰
- * ------------------------------------------------------------------
- * 通过 FreeAPI 上游的酷我音乐接口，提供：
- *   1. 关键字搜索歌曲（v0.3.0 起走 search.kuwo.cn/r.s，支持
- *      music/album/sheet/artist 四种类型，分页，带真实时长
- *      与 formats；r.s 失败回退 FreeAPI /search）
- *   2. 多音质播放（flac / 320 / 128）
- *   3. LRC 歌词获取（v0.4.0 起官方 mlyric 优先、FreeAPI 兜底；
- *      含翻译：LRC 自带交错翻译行）
- *   4. 单曲元信息补全（v0.3.0 起封面改写 800 尺寸）
- *   5. 榜单（v0.2.0 新增）：官方榜单目录 + 榜单详情
- *   6. 歌曲评论（v0.4.0 修通）：走酷我官方 App 评论接口
- *      ncomment.kuwo.cn/com.s（完整参数集，start/count 翻页）
- *   7. 专辑与歌手（v0.3.0 新增）：getAlbumInfo / getArtistWorks
- *   8. 真实歌单（v0.3.0 新增）：importMusicSheet /
- *      getMusicSheetInfo（v0.4.0 起 bd-api 全量分页，
- *      SSR 前 20 首作兜底）
- *   9. 推荐歌单（v0.3.0 新增）：getRecommendSheetTags /
- *      getRecommendSheetsByTag
- *  10. 播放兜底（v0.3.1 新增）：第一层（v0.4.1 起海棠，
- *      此前 FreeAPI）失败时走酷我官方 mobi.s 直连
- *      （type=convert_url_with_sign，服务端签名），
- *      带试听门禁（回包 duration 与已知时长不匹配即丢弃）。
- * ------------------------------------------------------------------
- * v0.4.2 改动（2026-12-14，小更新，升第三位；提速全做）：
- *   1. 封面补全摘死腿：fillKwSongCovers 不再打已死的
- *      ws.suol.cc FreeAPI（搜歌为死域名陪跑 0.2–2.5 秒），
- *      改同页同名同歌手借封面（同步、零请求）；归一化补
- *      web_artistpic_short 歌手图兜底。播放时 getMusicInfo
- *      走官方 r.s 回查补封面，不再打死中转（原 25 秒超时）。
- *   2. 搜歌摘 FreeAPI 竞速腿，只走官方 r.s；搜歌时后台
- *      预热海棠建连（60 秒内只热一次），点播走热连接。
- *   3. 起播改竞速：海棠 0ms + mobi.s 700ms hedge 并行，
- *      谁先验过整首谁赢；两腿试听门禁原样保留。
- *   4. HEAD 验大小超时 3s→1.5s（重试保留，fail-closed
- *      不变）；歌词摘 FreeAPI 死兜底，只走官方 mlyric。
- * v0.4.1 改动（2026-12-14，小更新，升第三位；中转解析被撤补腿）：
- *   1. 播放第一层 FreeAPI /song/{id}/url（ws.suol.cc 解析被撤、
- *      主腿已死）换海棠 musicapi.haitangw.net/music/kw.php
- *      （id/type=json/level，timeout 6s）；档位 low/standard→
- *      standard、high/super→exhigh（加密 .mflac 跳过、落
- *      mobi.s，不返回播不了的链）。code≠200/无 url/429 一律
- *      静默落第二层 mobi.s，不重试（本文件原无 429 冷却机制）。
- *      原先验 /song/{id} 一并去掉，少一跳。
- *   2. 现有 HEAD 验大小 fail-closed 试听门禁原样套在海棠 URL
- *      上；BASE_URL 未动，搜索（官方 r.s 腿在跑）/歌词/详情
- *      仍走原路，mobi.s 第二层一字未动。
- * v0.4.0 改动（2026-12-12，大更新，升第二位；可靠性方案酷我部分）：
- *   1. 评论修通：旧参数集少了 App 接口必需参数（aapiver/prod/
- *      digest/msgflag/newver），酷我才回 code 600，不是 IP 被拦。
- *      改走 ncomment.kuwo.cn/com.s 完整参数集（借鉴 LX Music
- *      kw/comment 手法），start/count 翻页，Dalvik UA；点赞读
- *      like_num，总数读 comments_counts。已死的 www 评论后备删除。
- *      VM 实测稻香 code 200、13198 条评论，翻页正常。
- *   2. 歌词官方优先：mlyric.kuwo.cn/mobi.s（lrcx=0 普通 LRC），
- *      回包 TP 头 + zlib + base64 + XOR "yeelion"；沙箱无 zlib，
- *      自带纯 JS DEFLATE 解压器（与风誰·酷狗 KRC 同款实现）。
- *      官方 LRC 同带交错翻译行，extractKwTranslation 不变；
- *      官方失败静默落 FreeAPI /lrc。
- *   3. 歌单全量分页：bd-api.kuwo.cn musicList（每页 80 首，
- *      带时长/封面）+ playlist/info 元信息，解决 SSR 只给
- *      前 20 首；bd-api 失败时第一页回落旧 SSR 路径。
- *   4. 播放链与 0.3.5 fail-closed 试听门禁一字未动。
- * v0.3.2 改动（2026-11-28，小更新，升第三位；skill 审计修）：
- *   1. getMediaSource 失败处理改回抛错：两层都拿不到时
- *      throw new Error("获取播放链接失败")，与网易云/酷狗/
- *      QQ 统一，按官方协议来，好让 App 降档重试；0.3.1
- *      的“返回 null”撤销（skill 协议节与兜底节自相矛盾，
- *      以协议为准，兜底节已同步改清）。
- *   2. getMusicInfo 失败时不再 return null，改为返回已有
- *      封面作回落 {artwork: song.artwork}（与 QQ 同款）；
- *      getMusicInfo 永不抛错。
- *   3. 封面回落（每日维护 0.2.4 同款，已同步进本文件）：
- *      cover_url 为空时补搜索结果自带封面。
- *   4. 补 primaryKey: ["id"]。
- * v0.3.3 改动（2026-12-09，小更新，升第三位；提速）：
- *   1. 搜歌并行抢：官方 r.s 与 FreeAPI /search 同时发，谁先带数据
- *      用谁；r.s 超时 15s→5s，FreeAPI /search 超时 20s→8s；
- *      结果、排序、格式化、封面补全逻辑不变。
- *   2. 补封面加 3 秒总时限：FreeAPI /song 单次约 2 秒、并发多了
- *      排队更慢，实测补 7–16 首封面要 8–13 秒、拖住整页搜索；
- *      时限到即返回，已补上的保留，没补上的留空（播放时
- *      getMusicInfo 会补），不阻塞搜索结果。
- *   3. 播放链不动（FreeAPI → mobi.s，不走 74520）。
- * ------------------------------------------------------------------
- * v0.3.1 改动（2026-11-28，小更新，升第三位）：
- *   1. 播放加第二层兜底：FreeAPI 失败时调酷我官方
- *      mobi.kuwo.cn/mobi.s（f=web、source=jiakong、
- *      type=convert_url_with_sign、surl=1），取 data.surl
- *      （https 直链）。来源：pdone/lx-music-source 里 jiexiang
- *      源的“后端 8：酷我官方”写法，取其精华、去其糟粕——只
- *      取这一路官方直连，第三方中转（长青/念心/聆澜/HYW/
- *      溯音）与手机版/车机版变体一律不采用。
- *   2. 试听门禁（jiexiang 原写法没有这一步）：回包必须
- *      code===200、data.surl 为 https 链接，且 duration 与
- *      已知时长匹配——已知时长 D 时回包 < 0.5×D 即试听丢弃；
- *      D 未知时回包 ≤30 秒即试听丢弃。实测：本机出口晴天
- *      （D=269）与七里香（D=299）都只回 duration 11 的通用
- *      试听片段（且与请求 rid 不一致），门禁全部拦下。
- *      真机住宅 IP 上回的是整首还是试听，只有真机能裁决；
- *      若真机也是试听，这层兜底作废、直接删掉。
- *   3. getMediaSource 失败处理：FreeAPI 失败不再抛错，静默
- *      走 mobi.s；两层都拿不到返回 null（与网易云/酷狗/QQ
- *      同款“实在没路只返回空结果”），不弹错不阻塞。FreeAPI
- *      请求本身（URL/参数/超时）一字未动。
- *   4. mobi.s 超时 3 秒；音质映射 low/standard→128kmp3、
- *      high→320kmp3、super→2000kflac（flac 档未经实测，
- *      待真机验收）。
- * ------------------------------------------------------------------
- * v0.1.1 改动（2026-11-22，相对原版 v0.1.1）：
- *   1. BASE_URL 换新中转：http://ws.suol.cc/kuwo/api（已死）→
- *      https://ws.suol.cc/freeapi/upstream/kuwo/api（http→https）。
- *      四条接口路径（/search、/song/{id}/url、/song/{id}/lrc、
- *      /song/{id}）与原版完全一致，只换域名前缀。
- *   2. 修 duration 单位：原版把 duration_s（秒）×1000 当毫秒返回，
- *      MusicFree 协议要的是秒，之前歌曲时长会显示成几千倍。
- *      现直接用秒（与风誰·酷狗 v0.4.5、风誰·网易云同款修法）。
- *   3. search 对非 music 类型直接返回空（原版不查 type，搜专辑
- *      也会把歌曲当专辑返回；与风誰·酷狗 v0.4.7、风誰·网易云
- *      行为一致）。
- *   4. 品牌改为 风誰·酷我（平台/作者/描述/文件头），原作者署名
- *      保留在文件头；去掉 updateURL。
- * v0.2.0 改动（2026-11-22，大更新，升第二位）：
- *   1. 新增榜单：getTopLists / getTopListDetail / getMusicSheetInfo。
- *      榜单目录走酷我官方榜单页 https://www.kuwo.cn/rankList 的
- *      SSR 数据（window.__NUXT__ 里的 bangMenu，5 组 36 榜，带
- *      封面），目录拉取失败重试 3 次、仍失败用内置榜单兜底
- *      （KW_TOPLIST_FALLBACK，2026-11-22 当天实测抓取的 36 榜）。
- *      榜单详情走 kbangserver.kuwo.cn/ksong.s（type=bang），
- *      每页 30 首，时长取 song_duration（duration 字段是脏数据，
- *      别用）；歌曲封面走 FreeAPI /song/{id} 详情批量补
- *      （ksong.s 不给封面，专辑封面地址无法从 albumid 推导）。
- *   2. 榜单详情返回统一补 coverImg/artwork + sheetItem +
- *      topListItem（三处都给，宿主读哪处都有），与风誰·酷狗
- *      v0.4.9 同款结构。
- * v0.2.1 改动（2026-11-22，小更新，升第三位）：
- *   1. 新增评论：getMusicComments（待真机验证，见下）。
- *      主路 comment.kuwo.cn/com.s 经典接口（type=get_comment，
- *      sid=歌曲数字 id，page/rows 翻页，https 不通再试 http）；
- *      后备 www.kuwo.cn/api/www/comment/getComments（带 reqId、
- *      plat=web、UA、Referer，尽力先取首页 cookie 补 kw_token
- *      与 csrf）。两路都失败/无数据时干净返回空数组，不编假
- *      数据、不抛错；返回 {isEnd, data:[{id, nickName, avatar,
- *      comment, like, createAt（毫秒）, location}]}，与风誰·酷狗
- *      /网易云/QQ 同款结构。
- *   2. 搜/播/歌词/详情/榜单逻辑一字未动。
- * v0.2.2 改动（2026-11-23，小更新，升第三位）：
- *   1. 补翻译：getLyric 返回 translation（与网易云/酷狗/QQ 同款
- *      结构）。酷我中转 LRC 里外文歌的翻译行与原文行共用同一时间
- *      戳、中文行紧跟原文行后，extractKwTranslation 按此规则抽
- *      取；中文歌与词/曲等元数据行无对应原文行，不会误收；抽不
- *      到时只返回 rawLrc，旧行为不变。实测《Shape of You》抽出
- *      翻译 87 行、《Perfect》29 行，《孤勇者》等中文歌翻译为空。
- * v0.2.3 改动（2026-11-24，小更新，升第三位）：
- *   1. 搜索缺封面的歌批量调详情接口补上（实测 20 首里 16 首
- *      cover_url 为空），榜单歌曲封面已补的逻辑复用。
- * v0.3.0 改动（2026-11-28，大更新，升第二位）：
- *   1. 多类型搜索：search 支持 music/album/sheet/artist，走
- *      search.kuwo.cn/r.s（参数 pcjson=1 + rformat=json +
- *      encoding=utf8 三者缺一不可——只加 rformat 回单引号
- *      伪 JSON，只加 pcjson 回老式文本；实测）。音乐搜索带
- *      真实 duration 与 formats；专辑/歌单/歌手各走各的
- *      字段（albumlist / abslist / abslist），分页公式
- *      isEnd = (pn+1)*rn >= TOTAL。
- *   2. 新增 getAlbumInfo / getArtistWorks：同走 r.s 的 stype
- *      分支（albuminfo / artist2music / albumlist），注意
- *      stype 分支不能带 all 关键词（带了会忽略 stype，
- *      回普通搜索）；返回的歌曲字段是小写（musicrid /
- *      name / duration / formats），与搜索的 abslist
- *      大写字段不同，归一化时两套都认。
- *   3. 新增 importMusicSheet + 真实歌单详情：三形态输入
- *      （www.kuwo.cn/playlist_detail/<id>、
- *      m.kuwo.cn/h5app/playlist/<id>、纯数字 id，正则已拿
- *      真链接验过）；歌单元信息走 nplserver.kuwo.cn/pl.svc
- *      （op=getlistinfo，GBK 回包，arraybuffer +
- *      TextDecoder("gbk") 解，不支持时回落默认解码）；
- *      歌曲走歌单详情页 SSR 的 musicList（pl.svc 的
- *      musiclist 恒为空，8 种参数组合实测均无歌，别用），
- *      只含前 20 首，isEnd=true（全量分页要走
- *      api/www/playListInfo，服务器侧被拦，待真机验证）。
- *   4. 新增 getRecommendSheetTags / getRecommendSheetsByTag：
- *      标签走 wapi.kuwo.cn（getTagList），置顶 4 标签
- *      （翻唱 1848、网络 621、伤感 146、欧美 35，
- *      digest 均为 "10000"）；digest "10000" 走
- *      getTagPlayList，其他 digest 走
- *      mobileinterfaces.kuwo.cn/er.s（7 种参数组合实测
- *      均回 {"result":"error"}，目前返回空，不阻塞）。
- *   5. 封面 800 + formats 透传：starheads/<n> 与
- *      albumcover/<n> 改写成 /800/（实测 200），无匹配
- *      时保留原 URL；搜索/专辑/歌手结果带 formats。
- *      另修 kwcdn 坏证书：img*.kwcdn.kuwo.cn 的 HTTPS
- *      证书 SAN 里没有 kwcdn 域名，严格校验的客户端
- *      会拒掉；/star/* 路径改写到 img1.kuwo.cn（实测
- *      同字节），非 /star/* 的 kwcdn 地址保留 http。
- *   6. 音乐搜索 r.s 失败时回退 FreeAPI /search（老路），
- *      播放/歌词/详情/榜单/评论逻辑一字未动。
- * 评论（v0.2.1 新增，v0.4.0 修通）：原版就没有 getMusicComments；
- *   2026-11-22 旧参数集（type/sid/page/rows/f/uid）实测 code 600、
- *   www 接口 "The request is illegal!"，当时误判为出口 IP 被标记；
- *   2026-12-12 扒 LX Music kw/comment 确认是少了 App 接口必需
- *   参数（aapiver/prod/digest/msgflag/newver），补齐后
- *   ncomment.kuwo.cn/com.s VM 实测 code 200 真实评论，
- *   无需登录/token/cookie/签名。手机端待真机验收。
- * 搜索结果无时长：上游 /search 只返回 id/歌名/歌手/封面，没有
- *   duration 字段，搜索结果 duration 为 0（原版同样为 0）；
- *   播放/详情时 getMusicInfo 会从 /song/{id} 取回真实秒数。
- *   不为每个搜索结果多调 20 次详情接口补时长（太慢），宿主
- *   刷新详情时会自动补全。
- * 播放兜底（v0.3.1，v0.4.1 第一层换海棠）：海棠 → 酷我官方
- *   mobi.s 直连（带试听门禁）；两层都拿不到抛错（v0.3.2 起），
- *   好让 App 降档重试。签名直链有时效，点播时现抓，不缓存。
- * ------------------------------------------------------------------
- * 字段约定：返回的歌曲对象统一为 MusicFree 通用 schema
- *   { id, platform, title, artist, album, artwork, duration }
- * 其中 duration 单位为秒。
- *
+ * kw-fengsui.js — 风誰·酷我 插件 v0.5.0
+ * 风誰制作，仅供个人使用。二开自 Z·酷我原版（wenshao 原作，
+ * Super Z 反编译），原作者致谢保留。
+ * 变更历史见仓库 CHANGELOG.md。竞速公共层由 shared/ 构建注入，
+ * 模板见 kw-fengsui.template.js。
+ * v0.5.0（2026-12-20）：瘦身第四台，竞速内联抽成公共层
+ * raceMediaLegs 同名同签名调用+头日志外移，只动结构不动行为；
+ * isKwTrialUrl fail-closed 试听门禁原样保留、不合并不动。
  */
-
 
 const axios = require("axios");
 const he = require("he");
@@ -1698,10 +1476,100 @@ async function fetchKwMobiUrl(song, quality) {
 }
 
 
+/**
+ * 播放腿竞速（T1）：多条腿并行，第一条带有效 URL 的胜出；全局 deadline
+ * 内都没胜出返回 null。失败/空腿不阻塞其它腿。
+ * @param {Array<Promise<object|null>>} legs 每条腿返回 {url, headers} 或 null
+ * @param {number} deadlineMs 全局 deadline（毫秒）
+ * @returns {Promise<object|null>}
+ */
+// ---- 错误码分流（2026-12-13 学付费源语义，用户批准）----
+// 429 限流：该腿冷却 60 秒跳过，不加重限流、其它腿照常竞速；
+// 取播 400 业务错不重试直接换路（搜歌 400 间歇性保留 1 次重试）。
+// 上游正常时零影响，不改成功路径。
+const legCooldownUntil = {};
+function legCooling(name) {
+  return Date.now() < (legCooldownUntil[name] || 0);
+}
+function coolLeg(name) {
+  legCooldownUntil[name] = Date.now() + 60000;
+}
+function httpStatusOf(e) {
+  return e && e.response && e.response.status;
+}
+
+function raceMediaLegs(legs, deadlineMs) {
+  return new Promise((resolve) => {
+    if (!legs || !legs.length) return resolve(null);
+    let pending = legs.length;
+    let done = false;
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        resolve(null);
+      }
+    }, deadlineMs);
+    legs.forEach((p) => {
+      Promise.resolve(p).then(
+        (v) => {
+          if (done) return;
+          if (v && v.url) {
+            done = true;
+            clearTimeout(timer);
+            resolve(v);
+          } else {
+            pending -= 1;
+            if (pending === 0) {
+              done = true;
+              clearTimeout(timer);
+              resolve(null);
+            }
+          }
+        },
+        () => {
+          if (done) return;
+          pending -= 1;
+          if (pending === 0) {
+            done = true;
+            clearTimeout(timer);
+            resolve(null);
+          }
+        }
+      );
+    });
+  });
+}
+
+// ---- 取链缓存 + 在途去重（T4）----
+// 只缓存已验过是整首的链接；TTL 5 分钟；键 = 平台:歌 ID:音质；
+// 同一首歌同一音质同时只取一次（挂同一 Promise）。
+const MEDIA_URL_CACHE_TTL = 5 * 60 * 1000;
+const MEDIA_URL_CACHE_MAX = 100;
+const mediaUrlCache = new Map();
+const mediaInflight = new Map();
+
+function getCachedMediaUrl(key) {
+  const hit = mediaUrlCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    mediaUrlCache.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function setCachedMediaUrl(key, value) {
+  if (mediaUrlCache.size >= MEDIA_URL_CACHE_MAX) {
+    const oldest = mediaUrlCache.keys().next().value;
+    if (oldest !== undefined) mediaUrlCache.delete(oldest);
+  }
+  mediaUrlCache.set(key, { value, expiresAt: Date.now() + MEDIA_URL_CACHE_TTL });
+}
+
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.4.3",
+  version: "0.5.0",
 
   primaryKey: ["id"],
 
@@ -1888,27 +1756,7 @@ module.exports = {
         if (!v) fireMobi();
       });
     });
-    const winner = await new Promise((resolve) => {
-      let pending = 2;
-      let done = false;
-      const timer = setTimeout(() => {
-        if (!done) { done = true; resolve(null); }
-      }, 12000);
-      [haitangLeg, mobiLeg].forEach((leg) =>
-        leg.then((v) => {
-          if (done) return;
-          if (v && v.url) {
-            done = true;
-            clearTimeout(timer);
-            resolve(v);
-          } else if (--pending === 0) {
-            done = true;
-            clearTimeout(timer);
-            resolve(null);
-          }
-        })
-      );
-    });
+    const winner = await raceMediaLegs([haitangLeg, mobiLeg], 12000);
     if (hedgeTimer) clearTimeout(hedgeTimer);
     if (winner) return winner;
     // v0.3.2：两腿都拿不到抛错，好让 App 降档重试
