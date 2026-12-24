@@ -1,10 +1,12 @@
 /**
- * kg-fengsui.js — 风誰·酷狗 插件 v0.8.0
+ * kg-fengsui.js — 风誰·酷狗 插件 v0.8.1
  * 风誰制作，仅供个人使用。二开自 Z·酷狗原版（wenshao 原作，
  * Super Z 反编译），原作者致谢保留。74520 解析兜底为第三方服务，
  * 作者 Yuyyy（https://linux.do/t/topic/3218803）。
  * 变更历史见仓库 CHANGELOG.md。公共层（竞速/冷却/缓存/74520/试听
  * 黑名单）由 shared/ 构建注入，模板见 kg-fengsui.template.js。
+ * v0.8.1（2026-12-25）：补推荐歌单分类（复用官方歌单搜索，
+ * 零新依赖）；播放/搜索链未动。
  * v0.8.0（2026-12-20）：瘦身第三台，公共层抽取+头日志外移，
  * 只动结构不动行为；签名/dfid/KRC 私有逻辑原样保留。
  */
@@ -1846,7 +1848,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 }
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.8.0",
+  version: "0.8.1",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",
@@ -2268,6 +2270,21 @@ module.exports = {
       artwork: song.artwork || "",
       duration: song.duration || 0,
     };
+  },
+
+  // v0.8.1 推荐歌单：酷狗公开推荐接口已下线，复用官方歌单搜索
+  // 按分类词拉取，结果 id 为 specialid，getMusicSheetInfo 可直接打开。
+  async getRecommendSheetTags() {
+    const tags = ["热门", "华语", "欧美", "日韩", "粤语", "民谣", "摇滚", "电子", "轻音乐", "伤感", "治愈", "运动"];
+    return {
+      pinned: tags.slice(0, 4).map((t) => ({ id: t, title: t })),
+      data: [{ title: "分类", data: tags.map((t) => ({ id: t, title: t })) }],
+    };
+  },
+
+  async getRecommendSheetsByTag(tag, page) {
+    const keyword = (tag && (tag.id || tag.title)) || "热门";
+    return searchKugouSheet(keyword, page || 1);
   },
 
   /**
