@@ -714,23 +714,8 @@ function normalizeKwRsArtist(raw) {
  */
 async function fetchKwRs(params) {
   const allParams = Object.assign({}, KW_RS_COMMON, params);
-  for (const base of [KW_RS, KW_RS_HTTP]) {
-    try {
-      const resp = await axios.get(base, {
-        params: allParams,
-        headers: { "User-Agent": UA, Referer: "https://www.kuwo.cn/" },
-        timeout: 5000,
-      });
-      const body =
-        typeof resp.data === "string"
-          ? JSON.parse(resp.data)
-          : resp.data;
-      if (body && typeof body === "object") return body;
-    } catch (e) {
-      // 换下一条路
-    }
-  }
-  return null;
+  const one=(base)=>axios.get(base,{params:allParams,headers:{"User-Agent":UA,Referer:"https://www.kuwo.cn/"},timeout:4000}).then(resp=>{const b=typeof resp.data==="string"?JSON.parse(resp.data):resp.data;if(b&&typeof b==="object")return b;throw new Error("bad");});
+  try{return await Promise.any([one(KW_RS),new Promise((res,rej)=>setTimeout(()=>one(KW_RS_HTTP).then(res,rej),700))]);}catch(e){return null;}
 }
 
 
@@ -1353,7 +1338,7 @@ async function isKwTrialUrl(url, durationSec) {
   let len = 0;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const resp = await axios.head(url, { timeout: 1500, maxRedirects: 5 });
+      const resp = await axios.head(url, { timeout: 1000, maxRedirects: 5 });
       len = Number(resp.headers && resp.headers["content-length"]) || 0;
       if (len) break; // 拿到长度，跳出重试
     } catch (e) {
@@ -1569,7 +1554,7 @@ function setCachedMediaUrl(key, value) {
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.5.0",
+  version: "0.5.1",
 
   primaryKey: ["id"],
 
@@ -1751,7 +1736,7 @@ module.exports = {
           resolve(null);
         }
       };
-      hedgeTimer = setTimeout(fireMobi, kwHaitangFailStreak >= 2 ? 0 : 700);
+      hedgeTimer = setTimeout(fireMobi, kwHaitangFailStreak >= 2 ? 0 : 400);
       haitangLeg.then((v) => {
         if (!v) fireMobi();
       });

@@ -860,7 +860,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.4.1",
+  version: "0.4.2",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
@@ -1277,7 +1277,7 @@ module.exports = {
         try {
           const response = await axios.get(
             NETEASE_API + "/api/artist/albums/" + artistId,
-            { params: { limit, offset }, timeout: 10000 }
+            { params: { limit, offset }, headers:{Referer:"https://music.163.com/","User-Agent":"Mozilla/5.0"}, timeout: 8000 }
           );
           if (response.data && response.data.code === 200) {
             const albums = response.data.hotAlbums || [];
@@ -1293,11 +1293,17 @@ module.exports = {
               })),
             };
           }
-          return { isEnd: true, data: [] };
-        } catch (e) {
-          // 失败重试一次，再失败返回空
-        }
+        } catch (e) {}
       }
+      try{
+        const name=artistItem.name||artistItem.title||"";
+        if(name){
+          const r=await axios.get(NETEASE_API+"/api/cloudsearch/pc",{params:{s:name,type:10,limit:100,offset:0},headers:{Referer:"https://music.163.com/","User-Agent":"Mozilla/5.0"},timeout:8000});
+          const albums=((r.data&&r.data.result&&r.data.result.albums)||[]).filter(al=>String(al.artist&&al.artist.id)===String(artistId));
+          const slice=albums.slice(offset,offset+limit);
+          if(slice.length) return {isEnd:offset+limit>=albums.length,data:slice.map(al=>({id:String(al.id),platform:"风誰·网易云",title:al.name||"未知专辑",artist:(al.artist&&al.artist.name)||name,artwork:(al.picUrl||"").replace("http://","https://"),_albumId:String(al.id)}))};
+        }
+      }catch(e){}
       return { isEnd: true, data: [] };
     }
     // 默认拉热门歌曲：官方接口一次给 50 首，按页切片；

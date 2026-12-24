@@ -807,6 +807,16 @@ function normalizeSheet(raw) {
  * @returns {Promise<{isEnd: boolean, data: Array} | null>}
  */
 async function searchOfficialQQ(keyword, page, searchType) {
+  if (searchType === "sheet") {
+    const tags=[...(QQ_SHEET_TAG_FALLBACK.pinned||[]),...(QQ_SHEET_TAG_FALLBACK.data||[]).flatMap(g=>g.data||[])];
+    const kw=String(keyword||"").trim();
+    const tag=tags.find(t=>t.title===kw)||tags.find(t=>kw&&t.title.includes(kw));
+    const fb=await fetchQQDissByTagOfficial(tag?tag.id:"10000000",page);
+    if(!fb||!fb.data.length) return fb;
+    if(tag) return fb;
+    const hit=fb.data.filter(x=>(x.title||"").includes(kw));
+    return {isEnd:fb.isEnd,data:hit.length?hit:fb.data};
+  }
   // 歌手兜底：单曲搜索结果里抽 singer
   if (searchType === "artist") {
     try {
@@ -1600,7 +1610,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.9.0",
+  version: "0.9.1",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -1645,7 +1655,7 @@ module.exports = {
     dl74520Login().catch(() => {});
     const page = pageNo || 1;
     // v0.8.6：只走官方 shc 搜索（死中转竞速腿摘除，不再陪跑；
-    // 歌单搜索无官方接口，中转已死返回空）。官方结果已补
+    // 歌单搜索走官方分类歌单按词匹配）。官方结果已补
     // 封面（400ms 上限）+ 原唱重排。
     const fb = await searchOfficialQQ(keyword, page, searchType);
     if (fb && Array.isArray(fb.data) && fb.data.length) {
