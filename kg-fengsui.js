@@ -1328,7 +1328,14 @@ async function fetchKugouLyricOfficial(song) {
     });
     const cands = searchRes.data && searchRes.data.candidates;
     if (!cands || !cands.length) return "";
-    const cand = cands[0];
+    // v0.8.2：候选按歌名+时长最接近选，不盲取第一条防串词
+    const normKg = (x) => String(x || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+    const wantKg = normKg(song.title || song.name);
+    const cand = cands.slice().sort((a, b) => {
+      const sa = (normKg(a.song) === wantKg ? 0 : 1) + (song.duration && a.duration ? Math.abs(a.duration / 1000 - song.duration) / 1000 : 0);
+      const sb = (normKg(b.song) === wantKg ? 0 : 1) + (song.duration && b.duration ? Math.abs(b.duration / 1000 - song.duration) / 1000 : 0);
+      return sa - sb;
+    })[0];
     // 先试 fmt=lrc（直接给 base64 的 LRC）
     try {
       const dlRes = await axios.get("https://lyrics.kugou.com/download", {
@@ -1848,7 +1855,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 }
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.8.1",
+  version: "0.8.2",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",

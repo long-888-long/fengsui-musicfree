@@ -860,7 +860,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.4.2",
+  version: "0.4.3",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
@@ -1245,7 +1245,7 @@ module.exports = {
         params: { ids: "[" + songId + "]" },
         timeout: 8000,
       });
-      const detail = (response.data?.songs || [])[0];
+      const detail = (response.data?.songs || []).find((x) => String(x.id) === String(songId));
       if (detail) return build(detail);
     } catch (e) {
       // 兜底也失败，返回空对象
@@ -1787,7 +1787,7 @@ module.exports = {
         params: { ids: "[" + songId + "]" },
         timeout: 8000,
       });
-      const detail = (response.data?.songs || [])[0];
+      const detail = (response.data?.songs || []).find((x) => String(x.id) === String(songId));
       if (detail) return build(detail);
     } catch (e) {
       // 兜底也失败，返回 null（不抛错）

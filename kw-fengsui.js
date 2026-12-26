@@ -1,5 +1,5 @@
 /**
- * kw-fengsui.js — 风誰·酷我 插件 v0.5.0
+ * kw-fengsui.js — 风誰·酷我 插件 v0.5.4
  * 风誰制作，仅供个人使用。二开自 Z·酷我原版（wenshao 原作，
  * Super Z 反编译），原作者致谢保留。
  * 变更历史见仓库 CHANGELOG.md。竞速公共层由 shared/ 构建注入，
@@ -541,16 +541,19 @@ function fillKwSongCovers(songs) {
 
 /**
  * v0.3.0：封面尺寸改写。starheads/<n> 与 albumcover/<n>
- * 改写成 /800/（实测 200）；无匹配时保留原 URL（参考源
+ * 改写成大尺寸；无匹配时保留原 URL（参考源
  * 没写回落会返回 undefined 封面，我们一定保留原 URL）。
+ * v0.5.2：800 改 500——57 张 albumcover 实测 800 仅 27 张
+ * 200、500 有 55 张 200，800 档大量 404 是封面空白真因；
+ * 500 仍够播放页大图。存量 800 封面经 getMusicInfo 也改回 500。
  * @param {string} u 原始封面地址
- * @returns {string} 800 尺寸地址或原地址
+ * @returns {string} 500 尺寸地址或原地址
  */
 function upgradeKwCover(u) {
   const s = kwImageUrl(u);
   if (!s) return "";
   const m = s.match(/^(.*\/(?:starheads|albumcover)\/)\d+(\/.*)$/);
-  if (m) return m[1] + "800" + m[2];
+  if (m) return m[1] + "500" + m[2];
   return s;
 }
 
@@ -561,7 +564,7 @@ function upgradeKwCover(u) {
  * hts_PICPATH 同理；前缀分别是 albumcover / starheads。
  * @param {string} shortPath 短路径
  * @param {string} kind "albumcover" 或 "starheads"
- * @returns {string} 完整封面地址（800 尺寸）或空串
+ * @returns {string} 完整封面地址（500 尺寸）或空串
  */
 function kwCoverFromShort(shortPath, kind) {
   const s = String(shortPath || "").trim();
@@ -1335,17 +1338,43 @@ async function fetchKwCommentsClassic(sid, pageNo) {
  * @returns {Promise<boolean>} true = 是试听或无法验证（丢弃），false = 放行
  */
 async function isKwTrialUrl(url, durationSec) {
+  // v0.5.4：HEAD 带 UA/Referer 且超时 1s→2.5s——冷连接实测
+  // HEAD 本身就要 ~0.7s，手机境外网络 1s 极易超时，fail-closed
+  // 会把整首好链全误杀（酷我全播不了真因）。HEAD 探不到再用
+  // Range GET 0-0 读 content-range 总长兜底；两法都探不到
+  // 仍 fail-closed 当试听，门禁不放松。
+  const probeHeaders = { "User-Agent": UA, Referer: "http://www.kuwo.cn/" };
   let len = 0;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 2 && !len; attempt++) {
     try {
-      const resp = await axios.head(url, { timeout: 1000, maxRedirects: 5 });
+      const resp = await axios.head(url, {
+        timeout: 2500,
+        maxRedirects: 5,
+        headers: probeHeaders,
+      });
       len = Number(resp.headers && resp.headers["content-length"]) || 0;
-      if (len) break; // 拿到长度，跳出重试
     } catch (e) {
-      // 继续重试
+      // 落 Range 探针
     }
   }
-  if (!len) return true; // 两次都探不到长度：当试听处理，落 mobi.s
+  if (!len) {
+    try {
+      const resp = await axios.get(url, {
+        timeout: 2500,
+        maxRedirects: 5,
+        headers: Object.assign({ Range: "bytes=0-0" }, probeHeaders),
+        responseType: "arraybuffer",
+      });
+      const cr = String(
+        (resp.headers && resp.headers["content-range"]) || ""
+      );
+      const m = cr.match(/\/(\d+)\s*$/);
+      if (m) len = Number(m[1]) || 0;
+      else if (resp.status === 200)
+        len = Number(resp.headers && resp.headers["content-length"]) || 0;
+    } catch (e) {}
+  }
+  if (!len) return true; // 两法都探不到长度：当试听处理，落 mobi.s
   const dur = Number(durationSec) || 0;
   if (dur > 0) {
     const expected = dur * 16 * 1024;
@@ -1373,7 +1402,7 @@ async function isKwTrialUrl(url, durationSec) {
 // 健康时行为不变（本文件仍无 429 冷却机制，不新加）。
 let kwHaitangFailStreak = 0;
 
-async function fetchKwHaitangUrl(song, quality) {
+async function fetchKwHaitangUrl(song, quality, levelOverride) {
   const id = kwNumericId(song.rid || song.musicrid || song.id || "");
   if (!id) return null;
   let resp;
@@ -1382,7 +1411,7 @@ async function fetchKwHaitangUrl(song, quality) {
       params: {
         id: id,
         type: "json",
-        level: KW_HAITANG_LEVEL[quality] || "standard",
+        level: levelOverride || KW_HAITANG_LEVEL[quality] || "standard",
       },
       timeout: 6000,
     });
@@ -1417,47 +1446,55 @@ async function fetchKwHaitangUrl(song, quality) {
  * @returns {Promise<string|null>} https 直链或 null（失败/试听）
  */
 async function fetchKwMobiUrl(song, quality) {
-  const br = KW_MOBI_BR[quality] || "128kmp3";
   const rawId = song.rid || song.musicrid || song.id || "";
   const rid = String(rawId)
     .replace(/^(MUSIC_|MP3_)/i, "")
     .replace(/\D/g, "");
   if (!rid) return null;
-  let resp;
-  try {
-    resp = await axios.get(KW_MOBI_S, {
-      params: {
-        f: "web",
-        rid: rid,
-        br: br,
-        source: "jiakong",
-        type: "convert_url_with_sign",
-        surl: 1,
-      },
-      headers: { "User-Agent": KW_MOBI_UA },
-      timeout: 3000,
-    });
-  } catch (e) {
-    return null;
+  // v0.5.4：首选 br 回 407/试听时降档再试（2000kflac→320k→128k），
+  // 实测不同 br 失败模式不同；duration 试听门禁每档原样保留。
+  const firstBr = KW_MOBI_BR[quality] || "128kmp3";
+  const brChain = [firstBr, "320kmp3", "128kmp3"].filter(
+    (v, i, a) => a.indexOf(v) === i
+  );
+  for (const br of brChain) {
+    let resp;
+    try {
+      resp = await axios.get(KW_MOBI_S, {
+        params: {
+          f: "web",
+          rid: rid,
+          br: br,
+          source: "jiakong",
+          type: "convert_url_with_sign",
+          surl: 1,
+        },
+        headers: { "User-Agent": KW_MOBI_UA },
+        timeout: 3000,
+      });
+    } catch (e) {
+      continue;
+    }
+    const d = resp.data && resp.data.data;
+    if (
+      !resp.data ||
+      resp.data.code !== 200 ||
+      !d ||
+      typeof d.surl !== "string" ||
+      d.surl.indexOf("https://") !== 0
+    ) {
+      continue;
+    }
+    const retDur = Number(d.duration) || 0;
+    const knownDur = Number(song.duration) || 0;
+    if (knownDur > 0) {
+      if (retDur < knownDur * 0.5) continue;
+    } else if (retDur <= 30) {
+      continue;
+    }
+    return d.surl;
   }
-  const d = resp.data && resp.data.data;
-  if (
-    !resp.data ||
-    resp.data.code !== 200 ||
-    !d ||
-    typeof d.surl !== "string" ||
-    d.surl.indexOf("https://") !== 0
-  ) {
-    return null;
-  }
-  const retDur = Number(d.duration) || 0;
-  const knownDur = Number(song.duration) || 0;
-  if (knownDur > 0) {
-    if (retDur < knownDur * 0.5) return null;
-  } else if (retDur <= 30) {
-    return null;
-  }
-  return d.surl;
+  return null;
 }
 
 
@@ -1554,7 +1591,7 @@ function setCachedMediaUrl(key, value) {
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.5.1",
+  version: "0.5.4",
 
   primaryKey: ["id"],
 
@@ -1701,14 +1738,24 @@ module.exports = {
     // 串行等满。两腿试听门禁原样保留：海棠 HEAD 验大小
     // fail-closed，mobi.s duration 门禁在 fetchKwMobiUrl 内。
     const haitangLeg = (async () => {
-      const url = await fetchKwHaitangUrl(song, quality);
-      if (!url) return null;
-      const trial = await isKwTrialUrl(url, song.duration);
-      if (trial) return null;
-      return {
-        url,
-        headers: { "User-Agent": UA, Referer: "http://www.kuwo.cn/" },
-      };
+      // v0.5.4：首档回试听/空时换另一档再试一次（exhigh↔standard），
+      // 有些歌一档试听另一档整首；两档都试听才认输落 mobi.s。
+      const firstLevel = KW_HAITANG_LEVEL[quality] || "standard";
+      const levels = [
+        firstLevel,
+        firstLevel === "exhigh" ? "standard" : "exhigh",
+      ];
+      for (const level of levels) {
+        const url = await fetchKwHaitangUrl(song, quality, level);
+        if (!url) continue;
+        const trial = await isKwTrialUrl(url, song.duration);
+        if (trial) continue;
+        return {
+          url,
+          headers: { "User-Agent": UA, Referer: "http://www.kuwo.cn/" },
+        };
+      }
+      return null;
     })().catch(() => null);
     // v0.4.3 自动版：海棠连续失败>=2 时 hedge=0 立即开火；
     // 海棠提前回空也立即触发，不干等（不多打请求）。
@@ -1779,7 +1826,7 @@ module.exports = {
     // v0.4.2：原走已死 FreeAPI /song/{id}（25 秒超时堵播放页），
     // 改官方 r.s 按歌名回查同 id 补封面/专辑/时长；已有封面
     // 直接回填不发请求。永不抛错，失败回已有封面。
-    const fallback = { artwork: (song && song.artwork) || "" };
+    const fallback = { artwork: upgradeKwCover((song && song.artwork) || "") };
     try {
       if (song && song.artwork && song.duration) {
         return {
@@ -1804,7 +1851,7 @@ module.exports = {
       const songs = list.map(normalizeKwRsSong).filter(Boolean);
       fillKwSongCovers(songs);
       const hit =
-        songs.find((x) => String(x.id) === String(song.id)) || songs[0];
+        songs.find((x) => String(x.id) === String(song.id));
       if (!hit) return fallback;
       return {
         id: String(song.id || hit.id),

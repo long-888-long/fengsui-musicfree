@@ -1,5 +1,5 @@
 /**
- * qq-fengsui.js — 风誰·QQ音乐 插件 v0.9.0
+ * qq-fengsui.js — 风誰·QQ音乐 插件 v0.9.2
  * 风誰制作，仅供个人使用。二开自 Z·QQ音乐原版（wenshao 原作，
  * Super Z 反编译），原作者致谢保留。74520 解析兜底为第三方服务，
  * 作者 Yuyyy（https://linux.do/t/topic/3218803）。
@@ -83,16 +83,27 @@ function buildCoverUrl(midOrUrl) {
   if (/^https?:\/\//i.test(str)) {
     // v0.5.12：所有完整封面 URL 一律转 https（v0.5.11 只转了 y.gtimg.cn，
     // 漏了 y.qq.com 等 http 封面——浏览器能打开不等于 App 内能加载）。
-    return str.replace(/^http:\/\//i, "https://");
+    // v0.9.2：y.qq.com/music/photo_new 一律改走 y.gtimg.cn 同路径
+    // （《只为你着迷》手机播放页占位、VM 上 y.qq.com 却 200；gtimg
+    // 是腾讯图片 CDN、歌手头像/榜单封面本就走它，127 个专辑 mid
+    // 双 host 实测全 200 同字节）。收藏里存的旧 y.qq.com 封面经
+    // getMusicInfo 回填时也会被这里改写。
+    return str
+      .replace(/^http:\/\//i, "https://")
+      .replace(
+        /^https:\/\/y\.qq\.com\/music\/photo_new\//i,
+        "https://y.gtimg.cn/music/photo_new/"
+      );
   }
   // 提取 mid：可能形如 M000abc.jpg.jpg 或纯 mid
   const midMatch = str.match(/M000([^.]+)\.jpg$/);
   const mid = midMatch ? midMatch[1] : str;
-  // v0.7.3：纯 mid 的封面改回直连 y.qq.com 原图站，不再走 fengshei-cover
+  // v0.7.3：纯 mid 的封面改回直连原图站，不再走 fengshei-cover
   // 中转。原因：Worker 回吐不带 Content-Length（分块流），App 内图片加载器
-  // 碰上会一直转圈出不来；浏览器能打开不等于 App 内能加载。y.qq.com 原图
-  // 带 Content-Length，手机浏览器直连已验证可开。
-  return "https://y.qq.com/music/photo_new/T002R300x300M000" + mid + ".jpg";
+  // 碰上会一直转圈出不来；浏览器能打开不等于 App 内能加载。
+  // v0.9.2：host 由 y.qq.com 改 y.gtimg.cn（理由见上），路径不变、
+  // 带 Content-Length。
+  return "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + mid + ".jpg";
 }
 
 /**
@@ -224,9 +235,7 @@ async function resolveNumericSongId(song) {
         break;
       }
     }
-    if (!matched && candidates.length) {
-      matched = candidates[0];
-    }
+    // v0.9.3：只认 songmid 严格匹配，绝不拿搜索第一条冒充（会串歌/串评论）
     if (!matched) {
       return "";
     }
@@ -281,10 +290,7 @@ async function resolveSongBySongId(song) {
       break;
     }
   }
-  // 退而求其次用第一条
-  if (!matched && candidates.length) {
-    matched = candidates[0];
-  }
+  // v0.9.3：只认 songid 严格匹配，无匹配返回 null，绝不拿第一条冒充
   if (!matched) {
     return null;
   }
@@ -917,6 +923,18 @@ function rankOriginalsFirst(songs, keyword) {
 // 中转挂了时走 QQ 官方接口，失败静默换路、全失败返回空、不抛错。
 // 兜底返回的数据格式与主路一致（封面/时长/字段齐全）。
 
+/** v0.9.3 歌词串位门禁：标题归一化后与 [ti:]/首行标题明显不一致则判串位 */
+function qqLyricTitleMismatch(rawLrc, song) {
+  const norm = (x) => String(x || "").toLowerCase().replace(/\([^)]*\)|（[^）]*）/g, "").replace(/[^\p{L}\p{N}]+/gu, "");
+  const want = norm(song && (song.title || song.name));
+  if (!want || !rawLrc) return false;
+  const ti = norm((String(rawLrc).match(/\[ti:([^\]]*)\]/) || [])[1]);
+  if (ti) return !(ti.includes(want) || want.includes(ti));
+  const first = (String(rawLrc).match(/\[\d+:\d+(?:\.\d+)?\]\s*([^\n]+)/) || [])[1] || "";
+  const head = norm(first.split(/\s+-\s+|-(?=[^\s])/)[0]);
+  return !!head && head.length >= 2 && !(head.includes(want) || want.includes(head)) && /-|：|:/.test(first);
+}
+
 /**
  * 官方歌词兜底（v0.5.9 新增）
  * c.y.qq.com fcg_query_lyric_new.fcg：有歌词、无翻译（翻译仍走 PlayLyricInfo）。
@@ -1259,7 +1277,7 @@ async function fetchQQSongDetailOfficial(songmid, timeout) {
     timeout || 5000
   );
   const track = d && d.track_info;
-  if (!track || !track.mid) return null;
+  if (!track || !track.mid || String(track.mid) !== String(songmid)) return null;
   return normalizeMusicuAlbumSong(track);
 }
 
@@ -1610,7 +1628,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.9.1",
+  version: "0.9.3",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -1853,7 +1871,7 @@ module.exports = {
    */
   async getMusicInfo(song) {
     const songmid = song && song.id;
-    const fallback = (song && song.artwork) || "";
+    const fallback = buildCoverUrl((song && song.artwork) || "");
     if (!songmid) return { artwork: fallback };
     const detail = await fetchQQSongDetailOfficial(songmid, 5000);
     if (detail && (detail.artwork || detail.title)) {
@@ -1899,16 +1917,19 @@ module.exports = {
     let songmid = song.id;
     if (/^\d+$/.test(String(songmid))) {
       const resolved = await resolveSongBySongId(song);
-      if (resolved && resolved.songmid) {
-        songmid = resolved.songmid;
-      }
+      if (!resolved || !resolved.songmid) return { rawLrc: "" };
+      songmid = resolved.songmid;
     }
     // v0.8.6：官方歌词与翻译并行（原中转歌词腿已死摘除，
     // 不再串行等中转失败才落官方）
-    const [rawLrc, translation] = await Promise.all([
+    let [rawLrc, translation] = await Promise.all([
       fetchQQOfficialLyric(songmid),
       fetchQQTranslation(songmid),
     ]);
+    if (rawLrc && qqLyricTitleMismatch(rawLrc, song)) {
+      rawLrc = await fetchQQOfficialLyric(songmid);
+      if (!rawLrc || qqLyricTitleMismatch(rawLrc, song)) return { rawLrc: "" };
+    }
     if (!rawLrc) {
       return { rawLrc: "" };
     }
