@@ -1,5 +1,5 @@
 /**
- * kw-fengsui.js — 风誰·酷我 插件 v0.5.4
+ * kw-fengsui.js — 风誰·酷我 插件 v0.5.5
  * 风誰制作，仅供个人使用。二开自 Z·酷我原版（wenshao 原作，
  * Super Z 反编译），原作者致谢保留。
  * 变更历史见仓库 CHANGELOG.md。竞速公共层由 shared/ 构建注入，
@@ -11,6 +11,7 @@
 
 const axios = require("axios");
 const he = require("he");
+const CryptoJS = require("crypto-js");
 
 
 // v0.4.2：原 FreeAPI 中转 ws.suol.cc 解析被撤已死，BASE_URL
@@ -83,6 +84,19 @@ const KW_RANK_PAGE = "https://www.kuwo.cn/rankList";
 const KW_BANG_SONGS = "https://kbangserver.kuwo.cn/ksong.s";
 const KW_TOP_PAGE_SIZE = 30;
 
+// v0.5.5：榜单详情主路改酷我车载端 wbd bang_info（LX 本体
+// leaderboard.js 同款公开客户端协议）：请求体 AES-128-ECB
+// 加密 + MD5 签名，响应同样加密，解开后每首自带 pic/pic300
+// 封面。kbangserver 原始数据根本没封面字段（榜单详情封面
+// 0/30 的真因），降为兜底：wbd 失败/密钥轮换时自动落回，
+// 封面变空但不报错、不倒退。appId/密钥是公开客户端参数。
+const KW_WBD_BANG = "https://wbd.kuwo.cn/api/bd/bang/bang_info";
+const KW_WBD_APP_ID = "y67sprxhhpws";
+const KW_WBD_KEY_BYTES = [
+  112, 87, 39, 61, 199, 250, 41, 191, 57, 68, 45, 114, 221, 94,
+  140, 228,
+];
+
 
 // 评论接口（v0.4.0 修通）：酷我官方 App 评论接口
 // ncomment.kuwo.cn/com.s，必须带完整参数集（aapiver/prod/
@@ -132,7 +146,8 @@ function prewarmKwHaitang(firstSong) {
 
 
 /**
- * 内置榜单兜底：榜单目录页拉取失败（重试 3 次仍无数据）时用。
+ * 内置榜单兜底：v0.5.5 起目录缓存优先，首次打开先回本表
+ * 并后台刷新 SSR，刷新失败也继续用本表。
  * 2026-11-22 当天从官方榜单页实测抓取的 36 个榜（5 组），
  * sourceid 是 ksong.s 要用的榜单 id，pic 是榜单封面。
  * 注意：zimg 封面地址带当日时间戳，时间久了可能失效；主路
@@ -436,25 +451,43 @@ function parseKwBangMenu(html) {
 
 
 /**
- * 拉取官方榜单目录（带 3 次重试：酷我 SSR 偶尔直接返回 500 错误页，
- * 无 bangMenu 时重试）。全部失败返回 null，由调用方走内置兜底。
+ * 拉取官方榜单目录。v0.5.5 起只在后台刷新时调用（目录缓存
+ * 优先、零等待返回，见 getTopLists），单次尝试、短超时：
+ * SSR 500 时不再重试 3 次拖 5–6 秒，失败保留旧缓存/内置表。
  * @returns {Promise<Array<{group: string, items: Array}>|null>}
  */
 async function fetchKwRankMenu() {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const resp = await axios.get(KW_RANK_PAGE, {
-        headers: { "User-Agent": UA, Referer: "https://www.kuwo.cn/" },
-        timeout: 15000,
-      });
-      const groups = parseKwBangMenu(String(resp.data || ""));
-      if (groups) return groups;
-    } catch (e) {
-      // 重试
-    }
-    await new Promise((r) => setTimeout(r, 800));
+  try {
+    const resp = await axios.get(KW_RANK_PAGE, {
+      headers: { "User-Agent": UA, Referer: "https://www.kuwo.cn/" },
+      timeout: 8000,
+    });
+    return parseKwBangMenu(String(resp.data || ""));
+  } catch (e) {
+    return null;
   }
-  return null;
+}
+
+// v0.5.5：榜单目录缓存（进程内）。首次打开零等待回内置
+// 36 榜并后台刷新 SSR，刷新成功写入缓存，下次打开用新表；
+// 缓存超过 6 小时同样先回缓存、后台再刷新。
+let kwTopListCache = null;
+let kwTopListCacheAt = 0;
+let kwTopListRefreshing = false;
+function refreshKwTopListCache() {
+  if (kwTopListRefreshing) return;
+  kwTopListRefreshing = true;
+  fetchKwRankMenu()
+    .then((groups) => {
+      if (groups && groups.length) {
+        kwTopListCache = groups;
+        kwTopListCacheAt = Date.now();
+      }
+    })
+    .catch(() => {})
+    .then(() => {
+      kwTopListRefreshing = false;
+    });
 }
 
 
@@ -503,6 +536,101 @@ async function fetchKwBangSongs(bangId, pageNo, pageSize) {
   return {
     name: String(body.name || ""),
     total: parseInt(body.num, 10) || 0,
+    songs,
+  };
+}
+
+
+/** 字节数组 → CryptoJS WordArray（wbd AES 密钥用） */
+function kwBytesToWordArray(bytes) {
+  const words = [];
+  for (let i = 0; i < bytes.length; i++) {
+    words[i >>> 2] |= bytes[i] << (24 - (i % 4) * 8);
+  }
+  return CryptoJS.lib.WordArray.create(words, bytes.length);
+}
+
+
+/**
+ * v0.5.5：榜单详情主路——车载端 wbd bang_info。
+ * 请求体 JSON 经 AES-128-ECB/Pkcs7 加密后 base64，签名
+ * MD5(appId + 密文 + time) 大写；响应是 base64 密文，
+ * 同密钥解开为 {code, data:{total, musiclist}}，每首带
+ * pic/pic300 封面（实测热歌/飙升/新歌/抖音/华语榜及翻页
+ * 均 30/30 有封面）。任何一步失败抛错，由调用方落
+ * kbangserver 兜底。
+ * @param {string} bangId 榜单 sourceid
+ * @param {number} pageNo 页码（从 1 开始）
+ * @param {number} pageSize 每页条数
+ * @returns {Promise<{name: string, total: number, songs: Array}>}
+ */
+async function fetchKwWbdBangSongs(bangId, pageNo, pageSize) {
+  const key = kwBytesToWordArray(KW_WBD_KEY_BYTES);
+  const body = {
+    uid: "",
+    devId: "",
+    sFrom: "kuwo_sdk",
+    user_type: "AP",
+    carSource: "kwplayercar_ar_6.0.1.0_apk_keluze.apk",
+    id: String(bangId),
+    pn: pageNo - 1,
+    rn: pageSize,
+  };
+  const time = Date.now();
+  const cipher = CryptoJS.AES.encrypt(
+    CryptoJS.enc.Utf8.parse(JSON.stringify(body)),
+    key,
+    { mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.Pkcs7 }
+  );
+  const data = CryptoJS.enc.Base64.stringify(cipher.ciphertext);
+  const sign = CryptoJS.MD5(KW_WBD_APP_ID + data + time)
+    .toString(CryptoJS.enc.Hex)
+    .toUpperCase();
+  const resp = await axios.get(KW_WBD_BANG, {
+    params: { data, time, appId: KW_WBD_APP_ID, sign },
+    headers: { "User-Agent": UA },
+    timeout: 6000,
+    responseType: "text",
+    transformResponse: [(d) => d],
+  });
+  let raw = String(resp.data || "").trim();
+  try {
+    raw = decodeURIComponent(raw);
+  } catch (e) {
+    // 本就是明文 base64 时 decodeURIComponent 可能抛错，保留原样
+  }
+  const decrypted = CryptoJS.AES.decrypt(
+    CryptoJS.lib.CipherParams.create({
+      ciphertext: CryptoJS.enc.Base64.parse(raw),
+    }),
+    key,
+    { mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.Pkcs7 }
+  );
+  const parsed = JSON.parse(decrypted.toString(CryptoJS.enc.Utf8));
+  const dataObj = (parsed && parsed.data) || {};
+  const list = Array.isArray(dataObj.musiclist) ? dataObj.musiclist : [];
+  if (!parsed || Number(parsed.code) !== 200 || !list.length) {
+    throw new Error("wbd bang_info 无数据");
+  }
+  const songs = list
+    .map((it) => {
+      const dur = Math.floor(Number(it.duration) || 0);
+      return {
+        id: String(it.id || ""),
+        platform: "风誰·酷我",
+        title: he.decode(String(it.name || "未知歌曲")),
+        artist: he.decode(String(it.artist || "未知歌手")),
+        album: he.decode(String(it.album || "")),
+        albumId: String(it.albumId || ""),
+        artwork: upgradeKwCover(it.pic300 || it.pic || ""),
+        duration: dur > 0 && dur < 100000 ? dur : 0,
+      };
+    })
+    .filter((s) => s.id);
+  if (!songs.length) throw new Error("wbd bang_info 无有效歌曲");
+  return {
+    name: String(dataObj.name || ""),
+    total: parseInt(dataObj.total, 10) || 0,
     songs,
   };
 }
@@ -1591,7 +1719,7 @@ function setCachedMediaUrl(key, value) {
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.5.4",
+  version: "0.5.5",
 
   primaryKey: ["id"],
 
@@ -1898,19 +2026,20 @@ module.exports = {
 
 
   /**
-   * 榜单目录（v0.2.0 新增）
-   * 主路：官方榜单页 SSR 数据（bangMenu，5 组 36 榜，带封面）；
-   * 主路 3 次重试仍失败时用内置榜单兜底；再失败返回空分组，不抛错。
+   * 榜单目录（v0.2.0 新增；v0.5.5 改缓存优先）
+   * 零等待返回：有缓存回缓存、无缓存回内置 36 榜（带封面），
+   * 同时后台单次刷新官方榜单页 SSR（bangMenu），成功写入
+   * 缓存供下次打开用新表。SSR 500 时不再重试拖 5–6 秒。
    * @returns {Promise<Array<{title: string, data: Array}>>}
    */
   async getTopLists() {
-    let groups = null;
-    try {
-      groups = await fetchKwRankMenu();
-    } catch (e) {
-      groups = null;
-    }
-    if (!groups || !groups.length) groups = KW_TOPLIST_FALLBACK;
+    const stale =
+      !kwTopListCache || Date.now() - kwTopListCacheAt > 6 * 3600 * 1000;
+    if (stale) refreshKwTopListCache();
+    const groups =
+      kwTopListCache && kwTopListCache.length
+        ? kwTopListCache
+        : KW_TOPLIST_FALLBACK;
     return groups.map((g) => ({
       title: g.group,
       data: g.items.map((it) => ({
@@ -1940,17 +2069,26 @@ module.exports = {
     }
     const bangId = sheetId.slice(7);
     const page = pageNo && pageNo > 0 ? pageNo : 1;
+    // v0.5.5：wbd bang_info 主路（每首自带封面），失败落
+    // kbangserver 兜底（无封面字段，行为不倒退）
     let fb = null;
     try {
-      fb = await fetchKwBangSongs(bangId, page, KW_TOP_PAGE_SIZE);
+      fb = await fetchKwWbdBangSongs(bangId, page, KW_TOP_PAGE_SIZE);
     } catch (e) {
       fb = null;
     }
     if (!fb || !fb.songs.length) {
+      try {
+        fb = await fetchKwBangSongs(bangId, page, KW_TOP_PAGE_SIZE);
+      } catch (e) {
+        fb = null;
+      }
+    }
+    if (!fb || !fb.songs.length) {
       return { isEnd: true, musicList: [] };
     }
-    // 榜单歌曲本身无封面：批量调详情补封面（失败留空，不阻塞）
-    await fillKwSongCovers(fb.songs);
+    // 同页借封面（同步零请求）：wbd 个别缺封面时借同名版本
+    fillKwSongCovers(fb.songs);
     const firstArt =
       (fb.songs.find((s) => s.artwork) || {}).artwork || "";
     const cover =
