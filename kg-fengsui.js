@@ -360,14 +360,21 @@ function normalizeKugouSingerSong(raw, fallbackArtist) {
     title = splitMatch[2].trim();
   }
   title = title.replace(/\.(mp3|flac|wav|m4a|aac|ogg|ape)$/i, "");
+  // v0.8.3：封面在 trans_param.union_cover（带 {size} 占位），
+  // 此前写死空串致歌手页歌曲全无封面、播放页也不补（2026-12-27 巡查实测 0/20）
+  const cover =
+    (raw.trans_param && raw.trans_param.union_cover) || raw.imgurl || "";
   return {
     id: String(raw.hash || ""),
     platform: "风誰·酷狗",
     title: title || "未知歌曲",
     artist: artist || "未知歌手",
     album: raw.album_name || "",
-    artwork: "",
+    artwork: toHttps(String(cover).replace("{size}", "240")),
     duration: Math.floor(Number(raw.duration) || 0),
+    _albumId: String(raw.album_id || ""),
+    _albumAudioId: String(raw.album_audio_id || ""),
+    _privilege: Number(raw.privilege) || 0,
   };
 }
 
@@ -463,7 +470,9 @@ function normalizeMobileCdnKugouSong(raw) {
 
 /**
  * 把 special/song 的歌曲归一化（歌单/专辑兜底用）
- * 字段：hash / filename（“歌手 - 歌名”）/ duration（秒）；无封面、无专辑名
+ * 字段：hash / filename（“歌手 - 歌名”）/ duration（秒）；
+ * 封面在 trans_param.union_cover（带 {size} 占位，v0.8.3 补上，
+ * 此前写死空串致歌单详情歌曲全无封面，2026-12-27 巡查实测 0/50）
  */
 function normalizeOfficialKugouSpecialSong(raw) {
   let title = String(raw.filename || "").trim();
@@ -480,7 +489,11 @@ function normalizeOfficialKugouSpecialSong(raw) {
     title: title || "未知歌曲",
     artist: artist || "未知歌手",
     album: raw.album_name || "",
-    artwork: "",
+    artwork: toHttps(
+      String(
+        (raw.trans_param && raw.trans_param.union_cover) || raw.imgurl || ""
+      ).replace("{size}", "240")
+    ),
     duration: Math.floor(Number(raw.duration) || 0), // 已是秒
     _albumId: String(raw.album_id || ""),
     _albumAudioId: String(raw.album_audio_id || ""),
@@ -1855,7 +1868,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 }
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.8.2",
+  version: "0.8.3",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",
