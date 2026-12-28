@@ -1204,6 +1204,47 @@ async function fetchKgPrivilege(song, qualityKey) {
 // null 计真实失败、有响应才清零，其余行为不变。
 let kgOfficialFailStreak = 0;
 
+/** 体积验整首 fail-closed：HEAD 探长度，失败 Range bytes=0-0 读
+ * content-range 兜底；两法探不到且元数据未验整首即拒绝。
+ * 已知时长按 64kbps 下限（duration*8192）判，10 秒 flac 试听
+ * 约 1MB、192 秒歌下限 1.57MB 可拦；时长未知下限 2MB。 */
+async function verifyKgFullTrack(url, song, metaVerified) {
+  if (!url || isTrialAudioUrl(url)) return false;
+  const duration = Number(song && song.duration) || 0;
+  let len = 0;
+  try {
+    const head = await axios.head(url, {
+      timeout: 2500,
+      maxRedirects: 5,
+      headers: { "User-Agent": UA, Referer: "http://www.kugou.com/" },
+    });
+    len = Number(head && head.headers && head.headers["content-length"]) || 0;
+  } catch (e) {}
+  if (!len) {
+    try {
+      const r = await axios.get(url, {
+        timeout: 2500,
+        maxRedirects: 5,
+        responseType: "arraybuffer",
+        headers: {
+          "User-Agent": UA,
+          Referer: "http://www.kugou.com/",
+          Range: "bytes=0-0",
+        },
+      });
+      const cr = String(
+        (r && r.headers && r.headers["content-range"]) || ""
+      );
+      const m = cr.match(/\/(\d+)\s*$/);
+      if (m) len = Number(m[1]) || 0;
+      else len = Number(r && r.headers && r.headers["content-length"]) || 0;
+    } catch (e) {}
+  }
+  if (!len) return !!metaVerified;
+  if (duration > 0) return len >= duration * 8192;
+  return len >= 2 * 1024 * 1024;
+}
+
 async function fetchKgOfficialMedia(song, quality) {
   try {
     const tier = KG_OFFICIAL_QUALITY[quality] || KG_OFFICIAL_QUALITY.standard;
@@ -1265,23 +1306,17 @@ async function fetchKgOfficialMedia(song, quality) {
     if (duration > 0 && timeLength > 0 && timeLength < duration * 0.5) {
       return null;
     }
-    if (duration > 60 && timeLength > 0 && timeLength <= 60) return null;
+    if (timeLength > 0 && timeLength <= 60 && !(duration > 0 && duration <= 60)) return null;
     // 码率门禁：实际码率低于请求档位下限说明被降档，让路中转
     const bitRate = Number(d.bitRate) || 0;
     if (bitRate > 0 && bitRate < tier.minBitRate) return null;
 
-    // HEAD 体积门禁：探到长度时按 128k 期望体积的 0.5 倍判试听
-    try {
-      const head = await axios.head(url, { timeout: 1500, maxRedirects: 5 });
-      const len =
-        Number(head && head.headers && head.headers["content-length"]) || 0;
-      if (len > 0 && duration > 0 && len < duration * 16 * 1024 * 0.5) {
-        return null;
-      }
-      if (len > 0 && duration <= 0 && len < 500 * 1024) return null;
-    } catch (e) {
-      // HEAD 探不到不单独判死：服务端 timeLength/fileSize 已验整首
-    }
+    // HEAD/Range 体积门禁 fail-closed（v0.8.4：10 秒超高音质试听
+    // 体积可超 500KB，旧门禁在时长未知时漏放；74520 腿此前不验）。
+    // 仅服务端 timeLength 已验整首时允许探针失败放行。
+    const metaVerified =
+      timeLength > 60 && (duration <= 0 || timeLength >= duration * 0.5);
+    if (!(await verifyKgFullTrack(url, song, metaVerified))) return null;
 
     const actualQuality =
       bitRate >= 400000
@@ -1868,7 +1903,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 }
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.8.3",
+  version: "0.8.4",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",
@@ -2013,7 +2048,12 @@ module.exports = {
               title: song.title,
               author: song.artist,
             });
-            resolve(dl && dl.url ? dl : null);
+            // v0.8.4：74520 腿同样验整首，试听绝不胜出/入缓存
+            resolve(
+              dl && dl.url && (await verifyKgFullTrack(dl.url, song, false))
+                ? dl
+                : null
+            );
           } catch (e) {
             resolve(null);
           }
