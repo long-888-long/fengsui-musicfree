@@ -1295,7 +1295,7 @@ async function fetchKwOfficialLyric(rid) {
     const resp = await axios.get(KW_MLYRIC, {
       params: { f: "web", type: "lyric", lrcx: 0, rid: String(rid), encode: "utf8" },
       headers: { "User-Agent": UA },
-      timeout: 8000,
+      timeout: 3000,
       responseType: "arraybuffer",
     });
     let bytes = new Uint8Array(resp.data);
@@ -1719,7 +1719,7 @@ function setCachedMediaUrl(key, value) {
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.5.6",
+  version: "0.5.7",
 
   primaryKey: ["id"],
 
@@ -1935,8 +1935,11 @@ module.exports = {
     if (rid) {
       const official = await fetchKwOfficialLyric(rid);
       if (official) {
+        const tiM = official.match(/\[ti:([^\]]*)\]/);
+        const norm = (x) => String(x || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+        if (tiM && song.title && norm(tiM[1]) !== norm(song.title)) return null;
         return {
-          rawLrc: official,
+          rawLrc: tiM ? official : "[ti:" + (song.title || "") + "]\n[ar:" + (song.artist || "") + "]\n" + official,
           translation: extractKwTranslation(official),
         };
       }

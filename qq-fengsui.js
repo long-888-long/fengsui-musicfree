@@ -1770,7 +1770,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.9.6",
+  version: "0.9.7",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -1909,7 +1909,7 @@ module.exports = {
             {
               params: { mid: songmid, quality: tier.q },
               headers: { "User-Agent": UA },
-              timeout: 4000, // v0.9.5 6000→4000：vkeys 故障时不拖失败判定/降档
+              timeout: 2500, // v0.9.7 4000→2500：vkeys 故障时不拖失败判定/降档
             }
           );
           const body = response.data;

@@ -941,7 +941,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.4.5",
+  version: "0.4.6",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
@@ -1212,7 +1212,7 @@ module.exports = {
     try {
       const response = await axios.get(NETEASE_API + "/api/song/lyric", {
         params: { id: songId, lv: 1, kv: 1, tv: -1 },
-        timeout: 8000,
+        timeout: 3000,
         headers: {
           Referer: "https://music.163.com/",
           "User-Agent":
@@ -1230,8 +1230,11 @@ module.exports = {
             .replace(/\\/g, "")
             .trim();
           if (!stripped) translation = "";
+          const tiM = rawLrc.match(/\[ti:([^\]]*)\]/);
+          const norm = (x) => String(x || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+          if (tiM && song.title && norm(tiM[1]) !== norm(song.title)) return { rawLrc: "" };
           return {
-            rawLrc,
+            rawLrc: tiM ? rawLrc : "[ti:" + (song.title || "") + "]\n[ar:" + (song.artist || "") + "]\n" + rawLrc,
             translation,
           };
         }
@@ -1316,6 +1319,7 @@ module.exports = {
    * @param {{_songId?: string, id: string, artwork?: string, album?: string, duration?: number}} song
    */
   async getMusicInfo(song) {
+    if (song && song.artwork && song.duration) return { artwork: wyCover(song.artwork), album: song.album, duration: song.duration };
     const songId = song._songId || song.id;
     const build = (detail) => ({
       artwork: wyCover((detail.al?.picUrl || detail.album?.picUrl) || song.artwork || ""),
@@ -1325,14 +1329,14 @@ module.exports = {
     try {
       const response = await axios.get(NETEASE_API + "/api/song/detail", {
         params: { ids: "[" + songId + "]" },
-        timeout: 8000,
+        timeout: 3000,
       });
       const detail = (response.data?.songs || []).find((x) => String(x.id) === String(songId));
       if (detail) return build(detail);
     } catch (e) {
       // 兜底也失败，返回空对象
     }
-    return {};
+    return { artwork: wyCover((song && song.artwork) || ""), album: song && song.album, duration: song && song.duration };
   },
 
   /**

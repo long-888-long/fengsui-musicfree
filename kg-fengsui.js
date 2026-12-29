@@ -1445,7 +1445,7 @@ async function fetchKugouLyricOfficial(song) {
   try {
     const searchRes = await axios.get("https://lyrics.kugou.com/search", {
       params: { ver: 1, man: "yes", client: "pc", hash: song.id },
-      timeout: 8000,
+      timeout: 3000,
     });
     const cands = searchRes.data && searchRes.data.candidates;
     if (!cands || !cands.length) return "";
@@ -1461,7 +1461,7 @@ async function fetchKugouLyricOfficial(song) {
     try {
       const dlRes = await axios.get("https://lyrics.kugou.com/download", {
         params: { ver: 1, client: "pc", id: cand.id, accesskey: cand.accesskey, fmt: "lrc", charset: "utf8" },
-        timeout: 8000,
+        timeout: 3000,
       });
       const dl = dlRes.data;
       if (dl && dl.status === 200 && dl.content) {
@@ -1475,7 +1475,7 @@ async function fetchKugouLyricOfficial(song) {
     try {
       const dlRes = await axios.get("https://lyrics.kugou.com/download", {
         params: { ver: 1, client: "pc", id: cand.id, accesskey: cand.accesskey, fmt: "krc", charset: "utf8" },
-        timeout: 8000,
+        timeout: 3000,
       });
       const dl = dlRes.data;
       if (dl && dl.status === 200 && dl.content) {
@@ -1976,7 +1976,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 }
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.8.6",
+  version: "0.8.7",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",
@@ -2182,17 +2182,10 @@ module.exports = {
    * 全失败返回 null，不抛错。
    */
   async getLyric(song) {
-    let rawLrc = "";
-    // v0.7.4：只走官方歌词接口（fmt=lrc，拿不到再试 fmt=krc 转 LRC）
-    if (!rawLrc) {
-      rawLrc = await fetchKugouLyricOfficial(song);
-    }
-    if (!rawLrc) {
-      return null;
-    }
-    // v0.4.4：补翻译——KRC 解开，翻译接上
+    // v0.8.7：原文与翻译并行，翻译封顶1500ms不拖原文
+    const rawP = fetchKugouLyricOfficial(song);
     let translation = "";
-    try {
+    const transP = (async () => { try {
       const searchParams = {
         ver: 1,
         man: "yes",
@@ -2203,11 +2196,11 @@ module.exports = {
       if (song.duration) searchParams.duration = song.duration * 1000;
       const searchRes = await axios.get(
         "https://lyrics.kugou.com/search",
-        { params: searchParams, timeout: 8000 }
+        { params: searchParams, timeout: 3000 }
       );
       const cands = searchRes.data && searchRes.data.candidates;
       if (cands && cands.length) {
-        const cand = cands[0];
+        const normKg2=(x)=>String(x||"").toLowerCase().replace(/[^\p{L}\p{N}]+/gu,""); const wantKg2=normKg2(song.title||song.name); const cand=cands.slice().sort((a,b)=>((normKg2(a.song)===wantKg2?0:1)+(song.duration&&a.duration?Math.abs(a.duration/1000-song.duration)/1000:0))-((normKg2(b.song)===wantKg2?0:1)+(song.duration&&b.duration?Math.abs(b.duration/1000-song.duration)/1000:0)))[0];
         const dlRes = await axios.get("https://lyrics.kugou.com/download", {
           params: {
             ver: 1,
@@ -2224,10 +2217,10 @@ module.exports = {
           translation = krcExtractTranslation(krcDecode(dl.content));
         }
       }
-    } catch (e) {
-      // 翻译拿不到就不要翻译，歌词照常返回
-      translation = "";
-    }
+    } catch (e) { translation = ""; } return translation; })();
+    const rawLrc = await rawP;
+    if (!rawLrc) return null;
+    translation = await Promise.race([transP, new Promise(r=>setTimeout(()=>r(""),1500))]);
     return { rawLrc, translation };
   },
 
