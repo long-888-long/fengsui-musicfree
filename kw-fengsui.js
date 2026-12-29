@@ -681,7 +681,7 @@ function upgradeKwCover(u) {
   const s = kwImageUrl(u);
   if (!s) return "";
   const m = s.match(/^(.*\/(?:starheads|albumcover)\/)\d+(\/.*)$/);
-  if (m) return m[1] + "500" + m[2];
+  if (m) return m[1] + "300" + m[2]; // v0.5.6 500改300：实测108KB→45KB，播放页300够用
   return s;
 }
 
@@ -1719,7 +1719,7 @@ function setCachedMediaUrl(key, value) {
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.5.5",
+  version: "0.5.6",
 
   primaryKey: ["id"],
 

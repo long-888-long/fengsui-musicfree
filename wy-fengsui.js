@@ -48,6 +48,14 @@ function brToQuality(br) {
  * cloudsearch 给 ar/al/dt，两边都要认。
  * @param {object} song 网易云原始歌曲对象
  */
+/** v0.4.5：网易封面原图常 260KB-1.5MB，统一缩到 300（实测
+ * 267KB→16KB）；非 music.126.net 或已带 param 不动。 */
+function wyCover(u) {
+  const s = String(u || "").replace("http://", "https://");
+  if (!s || !/music\.126\.net/.test(s) || /[?&]param=/.test(s)) return s;
+  return s + (s.includes("?") ? "&" : "?") + "param=300y300";
+}
+
 function formatSong(song) {
   const artists = song.artists || song.ar || [];
   const album = song.album || song.al || {};
@@ -57,7 +65,7 @@ function formatSong(song) {
     title: song.name || "未知",
     artist: artists.map((a) => a.name).join("/") || "未知歌手",
     album: album.name || "",
-    artwork: (album.picUrl || "").replace("http://", "https://"),
+    artwork: wyCover(album.picUrl || ""),
     duration: Math.floor((song.duration || song.dt || 0) / 1000), // ms → s
     _songId: String(song.id), // 防止宿主把 id 转成其他形式后丢失原始 id
   };
@@ -72,7 +80,7 @@ function formatSong(song) {
  * @returns {object} IArtistItem
  */
 function formatArtist(a) {
-  const pic = (a.picUrl || "").replace("http://", "https://");
+  const pic = wyCover(a.picUrl || "");
   return {
     id: String(a.id),
     platform: "风誰·网易云",
@@ -103,7 +111,7 @@ function formatAlbum(al) {
     platform: "风誰·网易云",
     title: al.name || "未知专辑",
     artist,
-    artwork: (al.picUrl || "").replace("http://", "https://"),
+    artwork: wyCover(al.picUrl || ""),
     _albumId: String(al.id),
   };
 }
@@ -116,7 +124,7 @@ function formatAlbum(al) {
  */
 function formatSheet(pl) {
   // 搜索歌单给 coverImgUrl，推荐歌单（personalized）给 picUrl，两边都认
-  const cover = (pl.coverImgUrl || pl.picUrl || "").replace("http://", "https://");
+  const cover = wyCover(pl.coverImgUrl || pl.picUrl || "");
   return {
     id: String(pl.id),
     platform: "风誰·网易云",
@@ -933,7 +941,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.4.4",
+  version: "0.4.5",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
@@ -1310,7 +1318,7 @@ module.exports = {
   async getMusicInfo(song) {
     const songId = song._songId || song.id;
     const build = (detail) => ({
-      artwork: ((detail.al?.picUrl || detail.album?.picUrl) || song.artwork || "").replace("http://", "https://"),
+      artwork: wyCover((detail.al?.picUrl || detail.album?.picUrl) || song.artwork || ""),
       album: (detail.al?.name || detail.album?.name) || song.album,
       duration: Math.floor(((detail.dt || detail.duration) || 0) / 1000) || song.duration,
     });
@@ -1362,7 +1370,7 @@ module.exports = {
                 platform: "风誰·网易云",
                 title: al.name || "未知专辑",
                 artist: (al.artists || []).map((a) => a.name).join("/") || artistItem.name || "",
-                artwork: (al.picUrl || "").replace("http://", "https://"),
+                artwork: wyCover(al.picUrl || ""),
                 _albumId: String(al.id),
               })),
             };
@@ -1375,7 +1383,7 @@ module.exports = {
           const r=await axios.get(NETEASE_API+"/api/cloudsearch/pc",{params:{s:name,type:10,limit:100,offset:0},headers:{Referer:"https://music.163.com/","User-Agent":"Mozilla/5.0"},timeout:8000});
           const albums=((r.data&&r.data.result&&r.data.result.albums)||[]).filter(al=>String(al.artist&&al.artist.id)===String(artistId));
           const slice=albums.slice(offset,offset+limit);
-          if(slice.length) return {isEnd:offset+limit>=albums.length,data:slice.map(al=>({id:String(al.id),platform:"风誰·网易云",title:al.name||"未知专辑",artist:(al.artist&&al.artist.name)||name,artwork:(al.picUrl||"").replace("http://","https://"),_albumId:String(al.id)}))};
+          if(slice.length) return {isEnd:offset+limit>=albums.length,data:slice.map(al=>({id:String(al.id),platform:"风誰·网易云",title:al.name||"未知专辑",artist:(al.artist&&al.artist.name)||name,artwork:wyCover(al.picUrl),_albumId:String(al.id)}))};
         }
       }catch(e){}
       return { isEnd: true, data: [] };
@@ -1423,7 +1431,7 @@ module.exports = {
       if (response.data && response.data.code === 200) {
         const a = response.data.artist || {};
         const hotSongs = (response.data.hotSongs || []).slice(0, 10).map(formatSong);
-        const pic = (a.picUrl || artistItem.avatar || artistItem.artwork || "").replace("http://", "https://");
+        const pic = wyCover(a.picUrl || artistItem.avatar || artistItem.artwork || "");
         return {
           id: String(a.id || artistId),
           platform: "风誰·网易云",
@@ -1468,7 +1476,7 @@ module.exports = {
         ((s.ar || s.artists) || []).map((a) => a.name).join("/") ||
         "未知歌手",
       album: (s.al || s.album)?.name || "",
-      artwork: (((s.al || s.album)?.picUrl) || "").replace("http://", "https://"),
+      artwork: wyCover(((s.al || s.album)?.picUrl) || ""),
       duration: Math.floor((s.dt || s.duration || 0) / 1000),
       _songId: String(s.id),
     });
@@ -1477,8 +1485,8 @@ module.exports = {
       platform: "风誰·网易云",
       title: detail.name || sheet.title,
       artist: detail.creator?.nickname || sheet.artist,
-      artwork: (detail.coverImgUrl || sheet.artwork || "").replace("http://", "https://"),
-      coverImg: (detail.coverImgUrl || sheet.artwork || "").replace("http://", "https://"),
+      artwork: wyCover(detail.coverImgUrl || sheet.artwork || ""),
+      coverImg: wyCover(detail.coverImgUrl || sheet.artwork || ""),
       description: detail.description || "",
     });
 
@@ -1659,7 +1667,7 @@ module.exports = {
       });
       const detail = response.data?.album;
       if (response.data?.code === 200 && detail) {
-        const cover = (detail.picUrl || album.artwork || "").replace("http://", "https://");
+        const cover = wyCover(detail.picUrl || album.artwork || "");
         const artistName =
           (detail.artist && detail.artist.name) ||
           (Array.isArray(detail.artists)
@@ -1780,7 +1788,7 @@ module.exports = {
         ((s.ar || s.artists) || []).map((a) => a.name).join("/") ||
         "未知歌手",
       album: (s.al || s.album)?.name || "",
-      artwork: (((s.al || s.album)?.picUrl) || "").replace("http://", "https://"),
+      artwork: wyCover(((s.al || s.album)?.picUrl) || ""),
       duration: Math.floor((s.dt || s.duration || 0) / 1000),
       _songId: String(s.id),
     });
@@ -1850,7 +1858,7 @@ module.exports = {
           .map((a) => a.name)
           .join("/") || "未知歌手",
       album: detail.al?.name || detail.album?.name || "",
-      artwork: (detail.al?.picUrl || detail.album?.picUrl || "").replace("http://", "https://"),
+      artwork: wyCover(detail.al?.picUrl || detail.album?.picUrl || ""),
       duration: Math.floor(((detail.dt || detail.duration) || 0) / 1000),
       _songId: String(detail.id || songId),
     });

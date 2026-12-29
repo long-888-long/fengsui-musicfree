@@ -1976,7 +1976,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 }
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.8.5",
+  version: "0.8.6",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",
@@ -2151,7 +2151,7 @@ module.exports = {
         };
         if (quality === "high" || quality === "super") {
           setTimeout(fire, 900);
-          Promise.resolve(officialLeg).then((v) => { if (!v) setTimeout(fire, 900); });
+          Promise.resolve(officialLeg).then((v) => { if (!v) fire(); }); // v0.8.6 官方全灭立即开火（旧版再等900ms与注释矛盾）
         } else fire();
       });
       const winner = await raceMediaLegs([officialLeg, legacyLeg, dlLeg], 12000);

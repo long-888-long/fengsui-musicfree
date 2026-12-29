@@ -483,7 +483,7 @@ async function resolveQQMediaMid(songmid) {
   if (!songmid) return "";
   if (qqMediaMidCache.has(songmid)) return qqMediaMidCache.get(songmid);
   let mid = "";
-  const detail = await fetchQQSongDetailOfficial(songmid, 3500);
+  const detail = await fetchQQSongDetailOfficial(songmid, 1500);
   mid = (detail && detail.mediaId && detail.mediaId !== songmid)
     ? detail.mediaId
     : "";
@@ -494,7 +494,7 @@ async function resolveQQMediaMid(songmid) {
         {
           params: { songmid, format: "json" },
           headers: { Referer: "https://y.qq.com/", "User-Agent": UA },
-          timeout: 3500,
+          timeout: 1500,
         }
       );
       const d =
@@ -546,10 +546,9 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality, duration) {
   const fileInfo = VKEY_FILE_CONFIG[quality] || VKEY_FILE_CONFIG.high;
   // 文件名必须用 strMediaMid；搜索结果常只给 songmid（mediaId==songmid），
   // 此时先调 fcg_play_single_song 取一次（带缓存），取不到再用 songmid 兜底
-  let mid = String(mediaMid || "").trim();
-  if (!mid || mid === songmid) {
-    mid = (await resolveQQMediaMid(songmid)) || String(songmid || "").trim();
-  }
+  // v0.9.5：不再串行等 media_mid 解析（实测 0.4-1.6 秒），
+  // 调用方先以 songmid 形态立即开火、真 media_mid 到达再重试。
+  const mid = String(mediaMid || songmid || "").trim();
   if (!songmid || !mid) return null;
   // v0.9.4 四种 filename 形态一次送（学 colder 流程重写）：部分年代
   // 歌只认 songmid+mediaMid 拼接形态、只送 mediaMid 形态 purl 恒空。
@@ -598,16 +597,12 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality, duration) {
     const data =
       resp && resp.data && resp.data.req_0 && resp.data.req_0.data;
     const infos = (data && data.midurlinfo) || [];
-    const info = infos.find((x) => x && x.purl) || infos[0];
-    const purl = info && info.purl;
-    if (!purl || typeof purl !== "string") return null;
     const sip =
       data.sip && data.sip.length
         ? data.sip
         : ["https://dl.stream.qqmusic.qq.com/"];
-    const full = sip[0] + purl;
-    if (isTrialAudioUrl(full)) return null;
-    if (!(await verifyQQFullTrack(full, duration))) return null;
+    const full = await pickQQVerifiedUrl(infos, sip, duration);
+    if (!full) return null;
     return {
       url: full,
       headers: { Referer: "https://y.qq.com/", "User-Agent": UA },
@@ -625,27 +620,43 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality, duration) {
  * 不存在文件（HEAD 224B 实测），HEAD/Range 探长度，已知时长按
  * 64kbps 下限、未知 500KB，探不到拒绝。 */
 async function verifyQQFullTrack(url, duration) {
+  // v0.9.5：HEAD 与 Range 并行竞速取先到的长度，串行两探最坏
+  // 4 秒是 0.9.4 起播变慢主因之一；门禁不变、探不到仍拒绝。
+  const hdrs = { Referer: "https://y.qq.com/", "User-Agent": UA };
+  const probe = (p) => p.then((len) => len || Promise.reject(new Error("no len")));
   let len = 0;
   try {
-    const head = await axios.head(url, {
-      timeout: 2000, maxRedirects: 5,
-      headers: { Referer: "https://y.qq.com/", "User-Agent": UA },
-    });
-    len = Number(head.headers && head.headers["content-length"]) || 0;
-  } catch (e) {}
-  if (!len) {
-    try {
-      const r = await axios.get(url, {
-        timeout: 2000, maxRedirects: 5, responseType: "arraybuffer",
-        headers: { Referer: "https://y.qq.com/", "User-Agent": UA, Range: "bytes=0-0" },
-      });
-      const m = String((r.headers && r.headers["content-range"]) || "").match(/\/(\d+)\s*$/);
-      if (m) len = Number(m[1]) || 0;
-    } catch (e) {}
-  }
+    len = await Promise.any([
+      probe(axios.head(url, { timeout: 1500, maxRedirects: 5, headers: hdrs })
+        .then((h) => Number(h.headers && h.headers["content-length"]) || 0)),
+      probe(axios.get(url, { timeout: 1500, maxRedirects: 5, responseType: "arraybuffer",
+        headers: Object.assign({}, hdrs, { Range: "bytes=0-0" }) })
+        .then((r) => {
+          const m = String((r.headers && r.headers["content-range"]) || "").match(/\/(\d+)\s*$/);
+          return m ? Number(m[1]) || 0 : 0;
+        })),
+    ]);
+  } catch (e) { len = 0; }
   if (!len) return false;
   const dur = Number(duration) || 0;
   return dur > 0 ? len >= dur * 8192 : len >= 500 * 1024;
+}
+
+/** v0.9.5：四形态 purl 并发验整首、按形态顺序取首个通过者。
+ * 旧版只验第一个 purl，假文件（224B）会误杀整条腿。 */
+async function pickQQVerifiedUrl(infos, sip, duration) {
+  const urls = [];
+  for (const info of infos || []) {
+    if (!info || !info.purl) continue;
+    const full = sip[0] + info.purl;
+    if (!isTrialAudioUrl(full) && !urls.includes(full)) urls.push(full);
+  }
+  if (!urls.length) return null;
+  const probes = urls.map((u) => verifyQQFullTrack(u, duration));
+  for (let i = 0; i < urls.length; i++) {
+    if (await probes[i]) return urls[i]; // 首个通过即返回，不等慢候选
+  }
+  return null;
 }
 
 /** zzc 签名（QQ 客户端 musics.fcg 公开流程）：SHA1 后取位拼装。 */
@@ -670,10 +681,7 @@ let _qqCryptoJs = null;
  */
 async function fetchQQUCommonUrl(songmid, mediaMid, quality, duration) {
   const fileInfo = VKEY_FILE_CONFIG[quality] || VKEY_FILE_CONFIG.high;
-  let mid = String(mediaMid || "").trim();
-  if (!mid || mid === songmid) {
-    mid = (await resolveQQMediaMid(songmid)) || String(songmid || "").trim();
-  }
+  const mid = String(mediaMid || songmid || "").trim();
   if (!songmid || !mid) return null;
   const files = [
     fileInfo.s + songmid + mid + fileInfo.e,
@@ -717,12 +725,9 @@ async function fetchQQUCommonUrl(songmid, mediaMid, quality, duration) {
     );
     const data = resp && resp.data && resp.data.req_0 && resp.data.req_0.data;
     const infos = (data && data.midurlinfo) || [];
-    const info = infos.find((x) => x && x.purl);
-    if (!info) return null;
     const sip = data.sip && data.sip.length ? data.sip : ["https://dl.stream.qqmusic.qq.com/"];
-    const full = sip[0] + info.purl;
-    if (isTrialAudioUrl(full)) return null;
-    if (!(await verifyQQFullTrack(full, duration))) return null;
+    const full = await pickQQVerifiedUrl(infos, sip, duration);
+    if (!full) return null;
     return { url: full, headers: { Referer: "https://y.qq.com/", "User-Agent": UA } };
   } catch (e) {
     if (httpStatusOf(e) === 429) coolLeg("ucommon");
@@ -1750,7 +1755,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.9.4",
+  version: "0.9.5",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -1858,10 +1863,17 @@ module.exports = {
 
       // T1 腿 V：QQ 官方 vkey 直连（v0.7.6 新增），与 vkeys 同时开火，
       // 第一条验过是整首的胜出；匿名回空 purl 时返回 null，不阻塞其它腿
+      const firstMid = (mediaId && mediaId !== songmid) ? mediaId : songmid;
       const vkeyLeg = (async () => {
         if (legCooling("vkey")) return null;
         try {
-          return await fetchQQVkeyUrl(songmid, (await mediaMidPromise) || mediaId, quality, song.duration);
+          const first = await fetchQQVkeyUrl(songmid, firstMid, quality, song.duration);
+          if (first) return first;
+          const trueMid = await mediaMidPromise;
+          if (trueMid && trueMid !== firstMid) {
+            return await fetchQQVkeyUrl(songmid, trueMid, quality, song.duration);
+          }
+          return null;
         } catch (e) {
           return null;
         }
@@ -1879,7 +1891,7 @@ module.exports = {
             {
               params: { mid: songmid, quality: tier.q },
               headers: { "User-Agent": UA },
-              timeout: 6000,
+              timeout: 4000, // v0.9.5 6000→4000：vkeys 故障时不拖失败判定/降档
             }
           );
           const body = response.data;
@@ -1936,7 +1948,14 @@ module.exports = {
           fired = true;
           if (legCooling("ucommon")) return resolve(null);
           try {
-            resolve(await fetchQQUCommonUrl(songmid, (await mediaMidPromise) || mediaId, quality, song.duration));
+            let r = await fetchQQUCommonUrl(songmid, firstMid, quality, song.duration);
+            if (!r) {
+              const trueMid = await mediaMidPromise;
+              if (trueMid && trueMid !== firstMid) {
+                r = await fetchQQUCommonUrl(songmid, trueMid, quality, song.duration);
+              }
+            }
+            resolve(r);
           } catch (e) { resolve(null); }
         };
         setTimeout(fire, 600);
