@@ -1259,17 +1259,15 @@ async function fetchKgOfficialMedia(song, quality) {
     const priv = await fetchKgPrivilege(song, tier.key);
     if (priv && !priv.obtainable) return null;
 
-    const response = await kgGatewayRequest({
-      url: "https://gateway.kugou.com/v5/url",
-      params: {
-        album_id: Number(song._albumId || 0),
+    const v5Params = (albumId, albumAudioId) => ({
+        album_id: albumId,
         area_code: 1,
         hash: String(song.id || "").toLowerCase(),
         ssa_flag: "is_fromtrack",
         version: 11430,
         page_id: 967177915,
         quality: tier.value,
-        album_audio_id: Number(song._albumAudioId || 0),
+        album_audio_id: albumAudioId,
         behavior: "play",
         pid: 411,
         cmd: 26,
@@ -1279,11 +1277,29 @@ async function fetchKgOfficialMedia(song, quality) {
         cdnBackup: 1,
         module: "",
         clientver: 11430,
-      },
+    });
+    let response = await kgGatewayRequest({
+      url: "https://gateway.kugou.com/v5/url",
+      params: v5Params(Number(song._albumId || 0), Number(song._albumAudioId || 0)),
       router: "trackercdn.kugou.com",
       encryptKey: true,
       timeout: 4000,
     });
+    // v0.8.5 hash-only 变体：带 album 无地址时再试 album 0,0
+    // （学 colder 流程；只在首试无 url 时多打一次，不拖慢成功路）
+    const firstUrl = response && response.data &&
+      ((Array.isArray(response.data.url) && response.data.url[0]) ||
+       (Array.isArray(response.data.backupUrl) && response.data.backupUrl[0]));
+    if (!firstUrl && (Number(song._albumId || 0) || Number(song._albumAudioId || 0))) {
+      const retry = await kgGatewayRequest({
+        url: "https://gateway.kugou.com/v5/url",
+        params: v5Params(0, 0),
+        router: "trackercdn.kugou.com",
+        encryptKey: true,
+        timeout: 4000,
+      });
+      if (retry) response = retry;
+    }
     // v0.7.6：kgGatewayRequest 吞 HTTP 错误回 null，此前无条件
     // 清零使 v5/url 的 400/404/5xx/超时永不计数、自动绕开失效
     // （2026-12-16 stub 时序实测）。null=真实失败计数；有响应
@@ -1337,6 +1353,63 @@ async function fetchKgOfficialMedia(song, quality) {
     else if (st === 400 || st === 404 || st >= 500 || !st) kgOfficialFailStreak++;
     return null;
   }
+}
+
+
+/**
+ * legacy/getdata 官方兜底腿（v0.8.5，学 colder 流程重写）：
+ * m.kugou getSongInfo.php（128k 整首，VM 实测《Peekaboo躲猫猫》
+ * VIP 亦给 192 秒/3.08MB 整首）+ wwwapi getdata（VM 回 30020
+ * SSA 拦截，手机可能通，失败静默）。两腿都过 verifyKgFullTrack
+ * fail-closed + timeLength 门禁，试听绝不胜出。实际档位 standard。
+ */
+async function fetchKgLegacyMedia(song) {
+  const headers = { "User-Agent": UA, Referer: "http://www.kugou.com/" };
+  const duration = Number(song.duration) || 0;
+  const check = async (url, timeLength) => {
+    if (!url || typeof url !== "string" || isTrialAudioUrl(url)) return null;
+    if (timeLength > 0 && timeLength <= 60 && !(duration > 0 && duration <= 60)) return null;
+    if (duration > 0 && timeLength > 0 && timeLength < duration * 0.5) return null;
+    const meta = timeLength > 60 && (duration <= 0 || timeLength >= duration * 0.5);
+    if (!(await verifyKgFullTrack(url, song, meta))) return null;
+    return { url, headers, quality: "standard" };
+  };
+  const legacy = (async () => {
+    try {
+      const r = await axios.get("https://m.kugou.com/app/i/getSongInfo.php", {
+        params: { cmd: "playInfo", hash: String(song.id || "").toLowerCase() },
+        headers: {
+          "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15",
+          Referer: "http://m.kugou.com",
+        },
+        timeout: 5000,
+      });
+      const d = r.data || {};
+      if (Number(d.status) !== 1) return null;
+      return check(d.url || d.backup_url, Number(d.timeLength) || 0);
+    } catch (e) { return null; }
+  })();
+  const getdata = (async () => {
+    try {
+      const r = await axios.get("https://wwwapi.kugou.com/yy/index.php", {
+        params: {
+          r: "play/getdata",
+          hash: String(song.id || "").toUpperCase(),
+          album_id: Number(song._albumId || 0),
+          mid: "fe0e97001229790f9065ef29dec3bdcd",
+          platid: 4,
+        },
+        headers: { "User-Agent": UA, Referer: "https://www.kugou.com/" },
+        timeout: 5000,
+      });
+      const d = (r.data && r.data.data) || {};
+      if (Number(r.data && r.data.status) !== 1) return null;
+      const tl = Number(d.timelength) > 1000 ? Number(d.timelength) / 1000 : Number(d.timelength) || 0;
+      return check(d.play_url, tl);
+    } catch (e) { return null; }
+  })();
+  const won = await raceMediaLegs([legacy, getdata], 8000);
+  return won && won.url ? won : null;
 }
 
 /**
@@ -1903,7 +1976,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 }
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.8.4",
+  version: "0.8.5",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",
@@ -2066,7 +2139,22 @@ module.exports = {
 
       // T1：第一条带有效 URL 的胜出；全局 deadline 8s
       // v0.7.0：官方腿加入竞速，deadline 不变，官方腿不能拖住播放
-      const winner = await raceMediaLegs([officialLeg, dlLeg], 12000);
+      // v0.8.5 legacy/getdata 兜底：standard/low 立即并行；
+      // high/super 延后 900ms，不抢 74520 高音质，官方全灭立即开火
+      const legacyLeg = new Promise((resolve) => {
+        let fired = false;
+        const fire = async () => {
+          if (fired) return;
+          fired = true;
+          try { resolve(await fetchKgLegacyMedia(song)); }
+          catch (e) { resolve(null); }
+        };
+        if (quality === "high" || quality === "super") {
+          setTimeout(fire, 900);
+          Promise.resolve(officialLeg).then((v) => { if (!v) setTimeout(fire, 900); });
+        } else fire();
+      });
+      const winner = await raceMediaLegs([officialLeg, legacyLeg, dlLeg], 12000);
       if (hedgeTimer) clearTimeout(hedgeTimer);
       if (winner && winner.url) {
         setCachedMediaUrl(cacheKey, winner);

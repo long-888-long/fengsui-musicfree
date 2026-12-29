@@ -542,7 +542,7 @@ function isLegDeathError(e) {
  * @param {string} quality 宿主音质档位（low/standard/high/super）
  * @returns {Promise<{url: string, headers: object} | null>}
  */
-async function fetchQQVkeyUrl(songmid, mediaMid, quality) {
+async function fetchQQVkeyUrl(songmid, mediaMid, quality, duration) {
   const fileInfo = VKEY_FILE_CONFIG[quality] || VKEY_FILE_CONFIG.high;
   // 文件名必须用 strMediaMid；搜索结果常只给 songmid（mediaId==songmid），
   // 此时先调 fcg_play_single_song 取一次（带缓存），取不到再用 songmid 兜底
@@ -551,7 +551,16 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality) {
     mid = (await resolveQQMediaMid(songmid)) || String(songmid || "").trim();
   }
   if (!songmid || !mid) return null;
-  const file = fileInfo.s + mid + fileInfo.e;
+  // v0.9.4 四种 filename 形态一次送（学 colder 流程重写）：部分年代
+  // 歌只认 songmid+mediaMid 拼接形态、只送 mediaMid 形态 purl 恒空。
+  // songmid/songtype 必须与 filename 等长重复，否则后三形态被判
+  // 101404（2026-12-29 VM 实测）。同一请求不加往返、不拖慢起播。
+  const files = [
+    fileInfo.s + songmid + mid + fileInfo.e,
+    fileInfo.s + mid + fileInfo.e,
+    fileInfo.s + songmid + songmid + fileInfo.e,
+    fileInfo.s + songmid + fileInfo.e,
+  ].filter((v, i, a) => a.indexOf(v) === i);
   let guid = "";
   const hex = "0123456789abcdef";
   for (let i = 0; i < 32; i++) guid += hex[Math.floor(Math.random() * 16)];
@@ -563,10 +572,10 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality) {
           module: "vkey.GetVkeyServer",
           method: "CgiGetVkey",
           param: {
-            filename: [file],
+            filename: files,
             guid,
-            songmid: [songmid],
-            songtype: [0],
+            songmid: files.map(() => songmid),
+            songtype: files.map(() => 0),
             uin: "0",
             loginflag: 0,
             loginType: 0,
@@ -588,7 +597,8 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality) {
     vkeyFailStreak = 0; // 端点活着（哪怕 104003 无权限），恢复 hedge
     const data =
       resp && resp.data && resp.data.req_0 && resp.data.req_0.data;
-    const info = data && data.midurlinfo && data.midurlinfo[0];
+    const infos = (data && data.midurlinfo) || [];
+    const info = infos.find((x) => x && x.purl) || infos[0];
     const purl = info && info.purl;
     if (!purl || typeof purl !== "string") return null;
     const sip =
@@ -597,6 +607,7 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality) {
         : ["https://dl.stream.qqmusic.qq.com/"];
     const full = sip[0] + purl;
     if (isTrialAudioUrl(full)) return null;
+    if (!(await verifyQQFullTrack(full, duration))) return null;
     return {
       url: full,
       headers: { Referer: "https://y.qq.com/", "User-Agent": UA },
@@ -604,6 +615,117 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality) {
   } catch (e) {
     if (httpStatusOf(e) === 429) coolLeg("vkey");
     else if (isLegDeathError(e)) vkeyFailStreak++;
+    return null;
+  }
+}
+
+
+
+/** QQ 直链体积验整首 fail-closed（v0.9.4）：四形态 purl 可能指向
+ * 不存在文件（HEAD 224B 实测），HEAD/Range 探长度，已知时长按
+ * 64kbps 下限、未知 500KB，探不到拒绝。 */
+async function verifyQQFullTrack(url, duration) {
+  let len = 0;
+  try {
+    const head = await axios.head(url, {
+      timeout: 2000, maxRedirects: 5,
+      headers: { Referer: "https://y.qq.com/", "User-Agent": UA },
+    });
+    len = Number(head.headers && head.headers["content-length"]) || 0;
+  } catch (e) {}
+  if (!len) {
+    try {
+      const r = await axios.get(url, {
+        timeout: 2000, maxRedirects: 5, responseType: "arraybuffer",
+        headers: { Referer: "https://y.qq.com/", "User-Agent": UA, Range: "bytes=0-0" },
+      });
+      const m = String((r.headers && r.headers["content-range"]) || "").match(/\/(\d+)\s*$/);
+      if (m) len = Number(m[1]) || 0;
+    } catch (e) {}
+  }
+  if (!len) return false;
+  const dur = Number(duration) || 0;
+  return dur > 0 ? len >= dur * 8192 : len >= 500 * 1024;
+}
+
+/** zzc 签名（QQ 客户端 musics.fcg 公开流程）：SHA1 后取位拼装。 */
+function qqZzcSign(text) {
+  if (!_qqCryptoJs) _qqCryptoJs = require("crypto-js");
+  const h = _qqCryptoJs.SHA1(text).toString(_qqCryptoJs.enc.Hex).toUpperCase();
+  const pick = (idx) => idx.map((i) => h[i] || "").join("");
+  const scramble = [89,39,179,150,218,82,58,252,177,52,186,123,120,64,242,133,143,161,121,179];
+  const bytes = scramble.map((v, i) => v ^ parseInt(h.slice(i * 2, i * 2 + 2), 16));
+  const b64 = _qqCryptoJs.enc.Base64.stringify(
+    _qqCryptoJs.lib.WordArray.create(bytes)
+  ).replace(/[+/=]/g, "");
+  return ("zzc" + pick([23,14,6,36,16,7,19]) + b64 + pick([16,1,32,12,19,27,8,5])).toLowerCase();
+}
+let _qqCryptoJs = null;
+
+/**
+ * UCommon 官方腿（v0.9.4）：u6 musics.fcg + zzc 签名，ct=19。
+ * 与 musicu 同为官方 vkey 通道、不同网关，vkeys 第三方故障时
+ * 多一条纯官方路。VM 机房 IP 回 104003 属预期（2026-12-29 实测
+ * 签名通 code=0），手机住宅 IP 出 purl 待验。试听黑名单照旧。
+ */
+async function fetchQQUCommonUrl(songmid, mediaMid, quality, duration) {
+  const fileInfo = VKEY_FILE_CONFIG[quality] || VKEY_FILE_CONFIG.high;
+  let mid = String(mediaMid || "").trim();
+  if (!mid || mid === songmid) {
+    mid = (await resolveQQMediaMid(songmid)) || String(songmid || "").trim();
+  }
+  if (!songmid || !mid) return null;
+  const files = [
+    fileInfo.s + songmid + mid + fileInfo.e,
+    fileInfo.s + mid + fileInfo.e,
+    fileInfo.s + songmid + songmid + fileInfo.e,
+    fileInfo.s + songmid + fileInfo.e,
+  ].filter((v, i, a) => a.indexOf(v) === i);
+  let guid = "";
+  const hex = "0123456789abcdef";
+  for (let i = 0; i < 32; i++) guid += hex[Math.floor(Math.random() * 16)];
+  const body = JSON.stringify({
+    comm: { ct: 19, cv: 1859, uin: "0", format: "json" },
+    req_0: {
+      module: "vkey.GetVkeyServer",
+      method: "CgiGetVkey",
+      param: {
+        filename: files,
+        guid,
+        songmid: files.map(() => songmid),
+        songtype: files.map(() => 0),
+        uin: "0",
+        loginflag: 0,
+        loginType: 0,
+        platform: "20",
+      },
+    },
+    loginUin: "0",
+  });
+  try {
+    const resp = await axios.post(
+      "https://u6.y.qq.com/cgi-bin/musics.fcg?sign=" + qqZzcSign(body),
+      body,
+      {
+        headers: {
+          "Content-Type": "application/json",
+          Referer: "https://y.qq.com/",
+          "User-Agent": UA,
+        },
+        timeout: 5000,
+      }
+    );
+    const data = resp && resp.data && resp.data.req_0 && resp.data.req_0.data;
+    const infos = (data && data.midurlinfo) || [];
+    const info = infos.find((x) => x && x.purl);
+    if (!info) return null;
+    const sip = data.sip && data.sip.length ? data.sip : ["https://dl.stream.qqmusic.qq.com/"];
+    const full = sip[0] + info.purl;
+    if (isTrialAudioUrl(full)) return null;
+    if (!(await verifyQQFullTrack(full, duration))) return null;
+    return { url: full, headers: { Referer: "https://y.qq.com/", "User-Agent": UA } };
+  } catch (e) {
+    if (httpStatusOf(e) === 429) coolLeg("ucommon");
     return null;
   }
 }
@@ -1628,7 +1750,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.9.3",
+  version: "0.9.4",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -1739,7 +1861,7 @@ module.exports = {
       const vkeyLeg = (async () => {
         if (legCooling("vkey")) return null;
         try {
-          return await fetchQQVkeyUrl(songmid, (await mediaMidPromise) || mediaId, quality);
+          return await fetchQQVkeyUrl(songmid, (await mediaMidPromise) || mediaId, quality, song.duration);
         } catch (e) {
           return null;
         }
@@ -1805,6 +1927,22 @@ module.exports = {
         }
       })();
 
+      // v0.9.4 UCommon 官方腿：600ms hedge，快腿全空立即开火，
+      // 健康时不加请求、不拖慢起播。
+      const ucommonLeg = new Promise((resolve) => {
+        let fired = false;
+        const fire = async () => {
+          if (fired) return;
+          fired = true;
+          if (legCooling("ucommon")) return resolve(null);
+          try {
+            resolve(await fetchQQUCommonUrl(songmid, (await mediaMidPromise) || mediaId, quality, song.duration));
+          } catch (e) { resolve(null); }
+        };
+        setTimeout(fire, 600);
+        Promise.all([vkeyLeg, vkeysLeg]).then(([a, b]) => { if (!a && !b) fire(); });
+      });
+
       // T1 腿 B：74520 解析，700ms hedge——vkey/vkeys 若快速回整首则不触发
       // v0.7.0：74520 解析兜底——本平台拿不到链接时走 74520 解析同平台同首歌
       // （QQ 付费歌 320k 可解析；不填账号时静默跳过，直接报干净错误）
@@ -1841,7 +1979,7 @@ module.exports = {
       });
 
       // T1：第一条带有效 URL 的胜出；全局 deadline 12s
-      const winner = await raceMediaLegs([vkeyLeg, vkeysLeg, dlLeg], 12000);
+      const winner = await raceMediaLegs([vkeyLeg, vkeysLeg, ucommonLeg, dlLeg], 12000);
       if (hedgeTimer) clearTimeout(hedgeTimer);
       if (winner && winner.url) {
         setCachedMediaUrl(cacheKey, winner);
