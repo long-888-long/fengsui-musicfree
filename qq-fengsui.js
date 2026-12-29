@@ -550,16 +550,17 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality, duration) {
   // 调用方先以 songmid 形态立即开火、真 media_mid 到达再重试。
   const mid = String(mediaMid || songmid || "").trim();
   if (!songmid || !mid) return null;
-  // v0.9.4 四种 filename 形态一次送（学 colder 流程重写）：部分年代
-  // 歌只认 songmid+mediaMid 拼接形态、只送 mediaMid 形态 purl 恒空。
-  // songmid/songtype 必须与 filename 等长重复，否则后三形态被判
-  // 101404（2026-12-29 VM 实测）。同一请求不加往返、不拖慢起播。
-  const files = [
-    fileInfo.s + songmid + mid + fileInfo.e,
-    fileInfo.s + mid + fileInfo.e,
-    fileInfo.s + songmid + songmid + fileInfo.e,
-    fileInfo.s + songmid + fileInfo.e,
-  ].filter((v, i, a) => a.indexOf(v) === i);
+  // v0.9.4 filename 形态（学 colder 流程重写）：部分年代歌只认
+  // songmid+mediaMid 拼接形态、只送 mediaMid 形态 purl 恒空。
+  // v0.9.6 收窄：去掉 prefix+songmid 单独形态——VM 实测它回
+  // 224B 假文件（401），且 media_mid 未知时有串到别首的风险；
+  // 真 media 已知只送拼接+media 两形态，未知先送 songmid+songmid
+  //（服务端按 songmid 参数映射回真 media 文件，VM 实测）。
+  // songmid/songtype 必须与 filename 等长重复。
+  const files = (mid !== songmid
+    ? [fileInfo.s + songmid + mid + fileInfo.e, fileInfo.s + mid + fileInfo.e]
+    : [fileInfo.s + songmid + songmid + fileInfo.e]
+  ).filter((v, i, a) => a.indexOf(v) === i);
   let guid = "";
   const hex = "0123456789abcdef";
   for (let i = 0; i < 32; i++) guid += hex[Math.floor(Math.random() * 16)];
@@ -601,7 +602,7 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality, duration) {
       data.sip && data.sip.length
         ? data.sip
         : ["https://dl.stream.qqmusic.qq.com/"];
-    const full = await pickQQVerifiedUrl(infos, sip, duration);
+    const full = await pickQQVerifiedUrl(infos, sip, duration, songmid, mid, fileInfo);
     if (!full) return null;
     return {
       url: full,
@@ -642,12 +643,23 @@ async function verifyQQFullTrack(url, duration) {
   return dur > 0 ? len >= dur * 8192 : len >= 500 * 1024;
 }
 
-/** v0.9.5：四形态 purl 并发验整首、按形态顺序取首个通过者。
- * 旧版只验第一个 purl，假文件（224B）会误杀整条腿。 */
-async function pickQQVerifiedUrl(infos, sip, duration) {
+/** v0.9.5：多形态 purl 并发验整首、按形态顺序取首个通过者。
+ * v0.9.6 身份门禁：info.songmid 必须等于请求 songmid；真 media
+ * 已知时 purl 文件名必须是 prefix+media 或 prefix+songmid+media，
+ * prefix+songmid 单独形态（假文件/串曲风险）直接拒绝。 */
+async function pickQQVerifiedUrl(infos, sip, duration, songmid, mediaMid, fileInfo) {
   const urls = [];
   for (const info of infos || []) {
     if (!info || !info.purl) continue;
+    if (info.songmid && String(info.songmid) !== String(songmid)) continue;
+    if (mediaMid && mediaMid !== songmid && fileInfo) {
+      const base = String(info.purl).split("?")[0].split("/").pop();
+      const okNames = [
+        fileInfo.s + mediaMid + fileInfo.e,
+        fileInfo.s + songmid + mediaMid + fileInfo.e,
+      ];
+      if (!okNames.includes(base)) continue;
+    }
     const full = sip[0] + info.purl;
     if (!isTrialAudioUrl(full) && !urls.includes(full)) urls.push(full);
   }
@@ -683,12 +695,10 @@ async function fetchQQUCommonUrl(songmid, mediaMid, quality, duration) {
   const fileInfo = VKEY_FILE_CONFIG[quality] || VKEY_FILE_CONFIG.high;
   const mid = String(mediaMid || songmid || "").trim();
   if (!songmid || !mid) return null;
-  const files = [
-    fileInfo.s + songmid + mid + fileInfo.e,
-    fileInfo.s + mid + fileInfo.e,
-    fileInfo.s + songmid + songmid + fileInfo.e,
-    fileInfo.s + songmid + fileInfo.e,
-  ].filter((v, i, a) => a.indexOf(v) === i);
+  const files = (mid !== songmid
+    ? [fileInfo.s + songmid + mid + fileInfo.e, fileInfo.s + mid + fileInfo.e]
+    : [fileInfo.s + songmid + songmid + fileInfo.e]
+  ).filter((v, i, a) => a.indexOf(v) === i);
   let guid = "";
   const hex = "0123456789abcdef";
   for (let i = 0; i < 32; i++) guid += hex[Math.floor(Math.random() * 16)];
@@ -726,7 +736,7 @@ async function fetchQQUCommonUrl(songmid, mediaMid, quality, duration) {
     const data = resp && resp.data && resp.data.req_0 && resp.data.req_0.data;
     const infos = (data && data.midurlinfo) || [];
     const sip = data.sip && data.sip.length ? data.sip : ["https://dl.stream.qqmusic.qq.com/"];
-    const full = await pickQQVerifiedUrl(infos, sip, duration);
+    const full = await pickQQVerifiedUrl(infos, sip, duration, songmid, mid, fileInfo);
     if (!full) return null;
     return { url: full, headers: { Referer: "https://y.qq.com/", "User-Agent": UA } };
   } catch (e) {
@@ -1056,7 +1066,12 @@ function qqLyricTitleMismatch(rawLrc, song) {
   const want = norm(song && (song.title || song.name));
   if (!want || !rawLrc) return false;
   const ti = norm((String(rawLrc).match(/\[ti:([^\]]*)\]/) || [])[1]);
-  if (ti) return !(ti.includes(want) || want.includes(ti));
+  if (ti && !(ti.includes(want) || want.includes(ti))) return true;
+  // v0.9.6：标题对上再核歌手 [ar:]，同名不同唱也算串位
+  const ar = norm((String(rawLrc).match(/\[ar:([^\]]*)\]/) || [])[1]);
+  const wantAr = norm(song && song.artist);
+  if (ti && ar && wantAr && !(ar.includes(wantAr) || wantAr.includes(ar))) return true;
+  if (ti) return false;
   const first = (String(rawLrc).match(/\[\d+:\d+(?:\.\d+)?\]\s*([^\n]+)/) || [])[1] || "";
   const head = norm(first.split(/\s+-\s+|-(?=[^\s])/)[0]);
   return !!head && head.length >= 2 && !(head.includes(want) || want.includes(head)) && /-|：|:/.test(first);
@@ -1755,11 +1770,14 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.9.5",
+  version: "0.9.6",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
-  primaryKey: ["id", "mediaId"],
+  // v0.9.6：primaryKey 只认 id。mediaId 搜索时=songmid、详情后=
+  // 真 media_mid 会变，进主键会让 App 的封面/歌词缓存身份中途
+  // 漂移（封面空白/歌词串位嫌疑），与其余三平台统一只认 id。
+  primaryKey: ["id"],
   supportedSearchType: ["music", "album", "artist", "sheet"],
   hints: {
     importMusicSheet: [
@@ -1895,6 +1913,10 @@ module.exports = {
             }
           );
           const body = response.data;
+          // v0.9.6 身份门禁：vkeys 回包 songMID 必须等于请求 songmid，
+          // 池子串回别首时体积门禁拦不住（整首也过），直接拒绝。
+          const retMid = body && body.data && (body.data.songMID || body.data.songmid || body.data.mid);
+          if (retMid && String(retMid) !== String(songmid)) return null;
           const url = body && body.code === 0 && body.data && body.data.url;
           // v0.8.7：风控码 110001 计真实失败；code 0 清零（哪怕
           // 试听被拒）；其它业务码（无版权等）不计数不清零。
@@ -2028,12 +2050,18 @@ module.exports = {
    */
   async getMusicInfo(song) {
     const songmid = song && song.id;
-    const fallback = buildCoverUrl((song && song.artwork) || "");
+    const fallback =
+      buildCoverUrl((song && song.artwork) || "") ||
+      buildCoverUrl((song && song.albumId) || "");
     if (!songmid) return { artwork: fallback };
-    const detail = await fetchQQSongDetailOfficial(songmid, 5000);
-    if (detail && (detail.artwork || detail.title)) {
+    // v0.9.6：已有封面立即回填，不等详情接口（原串行等最长 5 秒，
+    // 手机上详情慢/失败时播放页封面一直空白）。mediaId/duration
+    // 缺失由 getMediaSource 并行解析，不阻塞封面。
+    if (fallback) return { artwork: fallback };
+    const detail = await fetchQQSongDetailOfficial(songmid, 3000);
+    if (detail && detail.artwork) {
       return {
-        artwork: detail.artwork || fallback,
+        artwork: detail.artwork,
         title: detail.title,
         artist: detail.artist,
         album: detail.album,
@@ -2049,11 +2077,12 @@ module.exports = {
         {
           params: { songmid, format: "json" },
           headers: { Referer: "https://y.qq.com/" },
-          timeout: 10000,
+          timeout: 3000,
         }
       );
       const d = (response.data && response.data.data && response.data.data[0]) || null;
-      const albumMid = d && d.album && d.album.mid;
+      // 只认同 mid，绝不拿第一条冒充（串封面）
+      const albumMid = d && String(d.mid || "") === String(songmid) && d.album && d.album.mid;
       if (albumMid) return { artwork: buildCoverUrl(albumMid) };
     } catch (e) {
       // 取不到封面不阻塞播放，回填原有封面
@@ -2077,12 +2106,11 @@ module.exports = {
       if (!resolved || !resolved.songmid) return { rawLrc: "" };
       songmid = resolved.songmid;
     }
-    // v0.8.6：官方歌词与翻译并行（原中转歌词腿已死摘除，
-    // 不再串行等中转失败才落官方）
-    let [rawLrc, translation] = await Promise.all([
-      fetchQQOfficialLyric(songmid),
-      fetchQQTranslation(songmid),
-    ]);
+    // v0.8.6：官方歌词与翻译并行。v0.9.6：翻译等待封顶 1500ms，
+    // 原 Promise.all 等翻译最长 8 秒，期间 App 还显示上一首歌词
+    // （《只为你着迷》显示《把回忆拼好给你》嫌疑）；原文先到先回。
+    const transP = fetchQQTranslation(songmid).catch(() => "");
+    let rawLrc = await fetchQQOfficialLyric(songmid);
     if (rawLrc && qqLyricTitleMismatch(rawLrc, song)) {
       rawLrc = await fetchQQOfficialLyric(songmid);
       if (!rawLrc || qqLyricTitleMismatch(rawLrc, song)) return { rawLrc: "" };
@@ -2090,8 +2118,12 @@ module.exports = {
     if (!rawLrc) {
       return { rawLrc: "" };
     }
+    const translation = await Promise.race([
+      transP,
+      new Promise((resolve) => setTimeout(() => resolve(""), 1500)),
+    ]);
     const out = { rawLrc };
-    if (translation) {
+    if (translation && !qqLyricTitleMismatch(translation, song)) {
       out.translation = translation;
     }
     return out;
