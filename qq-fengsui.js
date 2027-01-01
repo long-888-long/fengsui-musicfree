@@ -1663,6 +1663,22 @@ let dl74520Cookies = {};
 let dl74520LastError = "";
 let dl74520Stage = "";
 let dl74520TokenNetFail = false; // 首页都连不上时别再打登录，诊断保留网络真因 // 当前进行阶段：取令牌/登录/解析；竞速 deadline 砍腿时报超时
+let dl74520FailSongId = "";
+let dl74520FailAt = 0;
+// 桌面宿主吞抛错（adapter 只 console.warn、播放失败默认 500ms 自动跳歌、
+// 无 toast），诊断须留痕：记下失败歌 id，getLyric 首行带出，用户回点
+// 这首歌在歌词页就能看见真因；成功解析即清。
+function noteDl74520Failure(songId) {
+  dl74520FailSongId = String(songId || "");
+  dl74520FailAt = Date.now();
+  try { console.error("[风誰诊断] 播放失败：" + dl74520Diag()); } catch (e) {}
+}
+function dl74520LyricPrefix(songId) {
+  if (!dl74520FailSongId || String(songId || "") !== dl74520FailSongId) return "";
+  if (Date.now() - dl74520FailAt > 10 * 60 * 1000) return "";
+  const d = dl74520Diag();
+  return d ? "[00:00.00]风誰诊断（上次播放失败原因）：" + d + "\n" : "";
+}
 function dl74520Diag() {
   if (dl74520LastError) return dl74520LastError;
   if (dl74520Stage) return dl74520Stage + "超时未返回（网络慢或到 dl.74520.xyz 不通）";
@@ -1905,6 +1921,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
   for (const r of results) {
     if (r && r.url) {
       dl74520LastError = "";
+      dl74520FailSongId = "";
       return r;
     }
   }
@@ -1916,7 +1933,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.9.10",
+  version: "0.9.11",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -2182,12 +2199,13 @@ module.exports = {
       });
 
       // T1：第一条带有效 URL 的胜出；全局 deadline 20s（给 74520 腿留足）
-      const winner = await raceMediaLegs([vkeyLeg, vkeysLeg, ucommonLeg, dlLeg], 20000);
+      const winner = await raceMediaLegs([vkeyLeg, vkeysLeg, ucommonLeg, dlLeg], 9000);
       if (hedgeTimer) clearTimeout(hedgeTimer);
       if (winner && winner.url) {
         setCachedMediaUrl(cacheKey, winner);
         return winner;
       }
+      noteDl74520Failure(songmid);
       throw new Error("无法获取播放链接，请稍后重试" + (dl74520Diag() ? "；" + dl74520Diag() : ""));
     })();
 
@@ -2284,7 +2302,7 @@ module.exports = {
       transP,
       new Promise((resolve) => setTimeout(() => resolve(""), 1500)),
     ]);
-    const out = { rawLrc };
+    const out = { rawLrc: dl74520LyricPrefix(song.id) + rawLrc };
     if (translation && !qqLyricTitleMismatch(translation, song)) {
       out.translation = translation;
     }

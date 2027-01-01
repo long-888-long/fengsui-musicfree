@@ -1,5 +1,5 @@
 /**
- * kg-fengsui.js — 风誰·酷狗 插件 v0.8.10
+ * kg-fengsui.js — 风誰·酷狗 插件 v0.8.11
  * 风誰制作，仅供个人使用。二开自 Z·酷狗原版（wenshao 原作，
  * Super Z 反编译），原作者致谢保留。74520 解析兜底为第三方服务，
  * 作者 Yuyyy（https://linux.do/t/topic/3218803）。
@@ -1952,6 +1952,22 @@ let dl74520Cookies = {};
 let dl74520LastError = "";
 let dl74520Stage = "";
 let dl74520TokenNetFail = false; // 首页都连不上时别再打登录，诊断保留网络真因 // 当前进行阶段：取令牌/登录/解析；竞速 deadline 砍腿时报超时
+let dl74520FailSongId = "";
+let dl74520FailAt = 0;
+// 桌面宿主吞抛错（adapter 只 console.warn、播放失败默认 500ms 自动跳歌、
+// 无 toast），诊断须留痕：记下失败歌 id，getLyric 首行带出，用户回点
+// 这首歌在歌词页就能看见真因；成功解析即清。
+function noteDl74520Failure(songId) {
+  dl74520FailSongId = String(songId || "");
+  dl74520FailAt = Date.now();
+  try { console.error("[风誰诊断] 播放失败：" + dl74520Diag()); } catch (e) {}
+}
+function dl74520LyricPrefix(songId) {
+  if (!dl74520FailSongId || String(songId || "") !== dl74520FailSongId) return "";
+  if (Date.now() - dl74520FailAt > 10 * 60 * 1000) return "";
+  const d = dl74520Diag();
+  return d ? "[00:00.00]风誰诊断（上次播放失败原因）：" + d + "\n" : "";
+}
 function dl74520Diag() {
   if (dl74520LastError) return dl74520LastError;
   if (dl74520Stage) return dl74520Stage + "超时未返回（网络慢或到 dl.74520.xyz 不通）";
@@ -2194,6 +2210,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
   for (const r of results) {
     if (r && r.url) {
       dl74520LastError = "";
+      dl74520FailSongId = "";
       return r;
     }
   }
@@ -2203,7 +2220,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 }
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.8.10",
+  version: "0.8.11",
   author: "风誰",
   description:
     "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/榜单/推荐歌单/歌单导入/评论/歌单详情（仅供个人使用）",
@@ -2382,12 +2399,13 @@ module.exports = {
           Promise.resolve(officialLeg).then((v) => { if (!v) fire(); }); // v0.8.6 官方全灭立即开火（旧版再等900ms与注释矛盾）
         } else fire();
       });
-      const winner = await raceMediaLegs([officialLeg, legacyLeg, dlLeg], 20000);
+      const winner = await raceMediaLegs([officialLeg, legacyLeg, dlLeg], 9000);
       if (hedgeTimer) clearTimeout(hedgeTimer);
       if (winner && winner.url) {
         setCachedMediaUrl(cacheKey, winner);
         return winner;
       }
+      noteDl74520Failure(song.id);
       throw new Error("获取播放链接失败" + (dl74520Diag() ? "；" + dl74520Diag() : ""));
     })();
 
@@ -2418,7 +2436,7 @@ module.exports = {
       both.translationP,
       new Promise((r) => setTimeout(() => r(""), 1500)),
     ]);
-    return { rawLrc: both.rawLrc, translation };
+    return { rawLrc: dl74520LyricPrefix(song.id) + both.rawLrc, translation };
   },
 
   /**
