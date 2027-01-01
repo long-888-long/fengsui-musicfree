@@ -941,7 +941,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.4.6",
+  version: "0.4.7",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
@@ -1201,7 +1201,7 @@ module.exports = {
 
   /**
    * 获取 LRC 歌词
-   * v0.3.0：改官方优先——/api/song/lyric（lv=1&kv=1&tv=-1，不登录
+   * v0.3.0：改官方优先——/api/song/lyric（lv=-1&kv=-1&tv=-1，不登录
    * 也能拉，lrc + tlyric 都有）；官方无歌词/失败时中转 lyric 静默
    * 兜底；全失败返回 {rawLrc:""}，不抛错（用户无感）。
    * @param {{_songId?: string, id: string}} song
@@ -1211,7 +1211,8 @@ module.exports = {
     // 主路：官方 api/song/lyric
     try {
       const response = await axios.get(NETEASE_API + "/api/song/lyric", {
-        params: { id: songId, lv: 1, kv: 1, tv: -1 },
+        // v0.4.7：lv=1 会过滤歌词版本=1 的新歌（实测《慢半拍》空词），-1 取最新版
+        params: { id: songId, lv: -1, kv: -1, tv: -1 },
         timeout: 3000,
         headers: {
           Referer: "https://music.163.com/",
