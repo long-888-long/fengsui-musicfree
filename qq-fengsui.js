@@ -5,6 +5,11 @@
  * 作者 Yuyyy（https://linux.do/t/topic/3218803）。
  * 变更历史见仓库 CHANGELOG.md。公共层（竞速/冷却/缓存/74520/试听
  * 黑名单）由 shared/ 构建注入，模板见 qq-fengsui.template.js。
+ * v0.9.9（2027-01-01）：桌面+安卓双端深查修复——UCommon zzc
+ * 签名 WordArray 字节误用（腿自引入起恒 code=2000）、推荐标签
+ * id 全表校正、歌单搜索不再拿热门冒充、sip 升 https、vkeys
+ * HEAD 失败 Range 兜底、Promise.any/\p{} 旧 Hermes 兼容、
+ * 空参守卫与专辑封面补齐。
  * v0.9.0（2026-12-20）：瘦身第二台，摘死中转认输桩直落官方，
  * 只动结构不动行为（另补 normalizeSong/Album/Sheet 缺失定义，
  * 修歌手专辑官方路 ReferenceError 与三处官方兜底被吞）。
@@ -599,7 +604,7 @@ async function fetchQQVkeyUrl(songmid, mediaMid, quality, duration) {
       resp && resp.data && resp.data.req_0 && resp.data.req_0.data;
     const infos = (data && data.midurlinfo) || [];
     const sip =
-      data.sip && data.sip.length
+      data && data.sip && data.sip.length
         ? data.sip
         : ["https://dl.stream.qqmusic.qq.com/"];
     const full = await pickQQVerifiedUrl(infos, sip, duration, songmid, mid, fileInfo);
@@ -626,18 +631,22 @@ async function verifyQQFullTrack(url, duration) {
   const hdrs = { Referer: "https://y.qq.com/", "User-Agent": UA };
   const probe = (p) => p.then((len) => len || Promise.reject(new Error("no len")));
   let len = 0;
-  try {
-    len = await Promise.any([
-      probe(axios.head(url, { timeout: 1500, maxRedirects: 5, headers: hdrs })
-        .then((h) => Number(h.headers && h.headers["content-length"]) || 0)),
-      probe(axios.get(url, { timeout: 1500, maxRedirects: 5, responseType: "arraybuffer",
-        headers: Object.assign({}, hdrs, { Range: "bytes=0-0" }) })
-        .then((r) => {
-          const m = String((r.headers && r.headers["content-range"]) || "").match(/\/(\d+)\s*$/);
-          return m ? Number(m[1]) || 0 : 0;
-        })),
-    ]);
-  } catch (e) { len = 0; }
+  // v0.9.9：不用 Promise.any（旧 Hermes 可能没有，抛错会被
+  // catch 吞成 len=0、vkey 腿在安卓上静默全灭），手动首成功竞速。
+  len = await new Promise((resolve) => {
+    let pending = 2;
+    const fail = () => { if (--pending === 0) resolve(0); };
+    probe(axios.head(url, { timeout: 1500, maxRedirects: 5, headers: hdrs })
+      .then((h) => Number(h.headers && h.headers["content-length"]) || 0))
+      .then(resolve, fail);
+    probe(axios.get(url, { timeout: 1500, maxRedirects: 5, responseType: "arraybuffer",
+      headers: Object.assign({}, hdrs, { Range: "bytes=0-0" }) })
+      .then((r) => {
+        const m = String((r.headers && r.headers["content-range"]) || "").match(/\/(\d+)\s*$/);
+        return m ? Number(m[1]) || 0 : 0;
+      }))
+      .then(resolve, fail);
+  });
   if (!len) return false;
   const dur = Number(duration) || 0;
   return dur > 0 ? len >= dur * 8192 : len >= 500 * 1024;
@@ -660,7 +669,10 @@ async function pickQQVerifiedUrl(infos, sip, duration, songmid, mediaMid, fileIn
       ];
       if (!okNames.includes(base)) continue;
     }
-    const full = sip[0] + info.purl;
+    // v0.9.9：sip 常回 http://*.qq.com，桌面混合内容/安卓
+    // cleartext 都可能拦；同 URL 换 https 实测 HEAD/Range
+    // 200/206 同体积，qq.com 域一律升 https。
+    const full = (sip[0] + info.purl).replace(/^http:\/\/([^/]*\.qq\.com)\//i, "https://$1/");
     if (!isTrialAudioUrl(full) && !urls.includes(full)) urls.push(full);
   }
   if (!urls.length) return null;
@@ -678,8 +690,13 @@ function qqZzcSign(text) {
   const pick = (idx) => idx.map((i) => h[i] || "").join("");
   const scramble = [89,39,179,150,218,82,58,252,177,52,186,123,120,64,242,133,143,161,121,179];
   const bytes = scramble.map((v, i) => v ^ parseInt(h.slice(i * 2, i * 2 + 2), 16));
+  // v0.9.9 修：WordArray.create(bytes) 把字节当 32 位 word，
+  // 签名变 125 字符满屏 a、服务端回 code=2000，UCommon 腿自
+  // v0.9.4 引入起从未通；须经 hex 解析成真字节串（45 字符，
+  // 与 Buffer 版逐字一致，实测 code=0）。
+  const hexStr = bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
   const b64 = _qqCryptoJs.enc.Base64.stringify(
-    _qqCryptoJs.lib.WordArray.create(bytes)
+    _qqCryptoJs.enc.Hex.parse(hexStr)
   ).replace(/[+/=]/g, "");
   return ("zzc" + pick([23,14,6,36,16,7,19]) + b64 + pick([16,1,32,12,19,27,8,5])).toLowerCase();
 }
@@ -735,7 +752,7 @@ async function fetchQQUCommonUrl(songmid, mediaMid, quality, duration) {
     );
     const data = resp && resp.data && resp.data.req_0 && resp.data.req_0.data;
     const infos = (data && data.midurlinfo) || [];
-    const sip = data.sip && data.sip.length ? data.sip : ["https://dl.stream.qqmusic.qq.com/"];
+    const sip = data && data.sip && data.sip.length ? data.sip : ["https://dl.stream.qqmusic.qq.com/"];
     const full = await pickQQVerifiedUrl(infos, sip, duration, songmid, mid, fileInfo);
     if (!full) return null;
     return { url: full, headers: { Referer: "https://y.qq.com/", "User-Agent": UA } };
@@ -958,7 +975,8 @@ async function searchOfficialQQ(keyword, page, searchType) {
     if(!fb||!fb.data.length) return fb;
     if(tag) return fb;
     const hit=fb.data.filter(x=>(x.title||"").includes(kw));
-    return {isEnd:fb.isEnd,data:hit.length?hit:fb.data};
+    // v0.9.9：非标签词无标题命中就回空，不再拿热门歌单冒充搜索结果
+    return {isEnd:true,data:hit};
   }
   // 歌手兜底：单曲搜索结果里抽 singer
   if (searchType === "artist") {
@@ -1062,7 +1080,8 @@ function rankOriginalsFirst(songs, keyword) {
 
 /** v0.9.3 歌词串位门禁：标题归一化后与 [ti:]/首行标题明显不一致则判串位 */
 function qqLyricTitleMismatch(rawLrc, song) {
-  const norm = (x) => String(x || "").toLowerCase().replace(/\([^)]*\)|（[^）]*）/g, "").replace(/[^\p{L}\p{N}]+/gu, "");
+  // v0.9.9：不用 \p{L} unicode 属性转义（旧 Hermes 解析不了会整插件挂），显式区间覆盖中日韩+字母数字
+  const norm = (x) => String(x || "").toLowerCase().replace(/\([^)]*\)|（[^）]*）/g, "").replace(/[^0-9a-z\u00c0-\u024f\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+/g, "");
   const want = norm(song && (song.title || song.name));
   if (!want || !rawLrc) return false;
   const ti = norm((String(rawLrc).match(/\[ti:([^\]]*)\]/) || [])[1]);
@@ -1553,11 +1572,15 @@ const QQ_TOPLIST_FALLBACK = [
 // 推荐歌单标签内置兜底（v0.5.9 新增）：中转 songlist/category 挂了时用这组标签
 // categoryId 为 QQ 音乐公开歌单分类 id，与 fcg_get_diss_by_tag 兼容
 const QQ_SHEET_TAG_FALLBACK = {
+  // v0.9.9：id 按 fcg_get_diss_tag_conf 官方分类表校正并逐个
+  // 实测有数据。旧表 pinned 10000001~3/民谣9/轻音乐17/运动19
+  // 已死（回 0 条），粤语169 实为日语、摇滚8 实为 R&B、电子11
+  // 实为摇滚、说唱14 实为 DJ、工作21 实为爵士、旅行22 实为蓝调。
   pinned: [
     { id: "10000000", title: "热门" },
-    { id: "10000001", title: "官方歌单" },
-    { id: "10000002", title: "经典" },
-    { id: "10000003", title: "流行" },
+    { id: "136", title: "经典" },
+    { id: "6", title: "流行" },
+    { id: "165", title: "华语" },
   ],
   data: [
     {
@@ -1565,29 +1588,30 @@ const QQ_SHEET_TAG_FALLBACK = {
       data: [
         { id: "165", title: "华语" },
         { id: "167", title: "欧美" },
-        { id: "168", title: "日韩" },
-        { id: "169", title: "粤语" },
+        { id: "168", title: "韩语" },
+        { id: "169", title: "日语" },
+        { id: "166", title: "粤语" },
       ],
     },
     {
       title: "流派",
       data: [
         { id: "6", title: "流行" },
-        { id: "8", title: "摇滚" },
-        { id: "9", title: "民谣" },
-        { id: "11", title: "电子" },
-        { id: "14", title: "说唱" },
-        { id: "17", title: "轻音乐" },
+        { id: "11", title: "摇滚" },
+        { id: "28", title: "民谣" },
+        { id: "24", title: "电子" },
+        { id: "153", title: "说唱" },
+        { id: "15", title: "轻音乐" },
       ],
     },
     {
       title: "场景",
       data: [
-        { id: "19", title: "运动" },
-        { id: "20", title: "学习" },
-        { id: "21", title: "工作" },
-        { id: "22", title: "旅行" },
-        { id: "23", title: "睡前" },
+        { id: "99", title: "运动" },
+        { id: "101", title: "学习" },
+        { id: "94", title: "工作" },
+        { id: "81", title: "旅行" },
+        { id: "78", title: "睡前" },
       ],
     },
   ],
@@ -1635,13 +1659,19 @@ let dl74520Cookies = {};
 function captureDl74520Cookies(res) {
   try {
     const h = (res && res.headers) || {};
-    let sc = h["set-cookie"] || h["Set-Cookie"];
-    if (!sc) return;
-    if (!Array.isArray(sc)) sc = [sc];
+    const sc = h["set-cookie"] || h["Set-Cookie"];
+    // 只认数组形态（桌面 Node axios）：安卓 RN 若回合并字符串，宿主 Cookie 罐
+    // 本来就会自动带，手动捕获第一对再回传反而可能覆盖宿主罐丢其余 cookie。
+    if (!Array.isArray(sc)) return;
     for (const line of sc) {
       const pair = String(line).split(";")[0].trim();
       const eq = pair.indexOf("=");
-      if (eq > 0) dl74520Cookies[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+      if (eq > 0) {
+        const name = pair.slice(0, eq).trim();
+        const value = pair.slice(eq + 1).trim();
+        if (value) dl74520Cookies[name] = value;
+        else delete dl74520Cookies[name];
+      }
     }
   } catch (e) {}
 }
@@ -1716,6 +1746,7 @@ async function dl74520Login() {
         }
         return false;
       } catch (e) {
+        captureDl74520Cookies(e && e.response);
         // 429 限流：74520 腿冷却 60 秒，不再打
         if (httpStatusOf(e) === 429) {
           coolLeg("dl74520");
@@ -1747,6 +1778,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
   const map = DL74520_QUALITY[platform] || DL74520_QUALITY.qqmusic;
   const keys = map[quality] || map.standard;
   let tokenRetried = false;
+  let authRetried = false;
   try {
     if (!(await dl74520Login())) return null;
     for (let i = 0; i < keys.length; i++) {
@@ -1770,6 +1802,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
         const url = inner.url || inner.audio_url || d.url || d.audio_url || "";
         if (url) return { url, headers: {} };
       } catch (e) {
+        captureDl74520Cookies(e && e.response);
         const status = e && e.response && e.response.status;
         // 429 限流：冷却 60 秒并停掉剩余档位，不加重限流
         if (status === 429) {
@@ -1786,10 +1819,15 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
             continue;
           }
         }
-        // 档位 404 换下一档；401 会话过期则重登一次再试下一档
-        if (status === 401) {
+        // 档位 404 换下一档；401 会话过期重登后重试当前档一次
+        // （旧版 continue 跳过当前档，首选音质白白丢掉）
+        if (status === 401 && !authRetried) {
+          authRetried = true;
           dl74520LoggedIn = false;
-          if (await dl74520Login()) continue;
+          if (await dl74520Login()) {
+            i--;
+            continue;
+          }
         }
       }
     }
@@ -1800,7 +1838,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 module.exports = {
   platform: PLATFORM,
   author: "风誰",
-  version: "0.9.8",
+  version: "0.9.9",
   description:
     "风誰制作 · QQ音乐二开专用版（原版中转 + 评论补全 + 搜索翻页，仅供个人使用）",
   cacheControl: "no-cache",
@@ -1972,6 +2010,22 @@ module.exports = {
           } catch (e) {
             len = 0;
           }
+          // v0.9.9：HEAD 探不到时 Range 兜底（与 vkey 腿一致），
+          // 部分 CDN 对 HEAD 回 403/无长度，整首不该被误杀。
+          if (!len) {
+            try {
+              const r = await axios.get(url, {
+                headers: Object.assign({}, headers, { Range: "bytes=0-0" }),
+                timeout: 1500,
+                maxRedirects: 5,
+                responseType: "arraybuffer",
+              });
+              const m = String((r.headers && r.headers["content-range"]) || "").match(/\/(\d+)\s*$/);
+              len = m ? Number(m[1]) || 0 : 0;
+            } catch (e) {
+              len = 0;
+            }
+          }
           if (!len) return null;
           const dur = Number(song.duration) || 0;
           if (dur > 0) {
@@ -1982,7 +2036,7 @@ module.exports = {
           } else if (len < 500 * 1024) {
             return null;
           }
-          return { url, headers };
+          return { url: url.replace(/^http:\/\/([^/]*\.qq\.com)\//i, "https://$1/"), headers };
         } catch (e) {
           // 429 限流冷却 60 秒；400 等业务错只打 1 次不重试
           if (httpStatusOf(e) === 429) coolLeg("vkeys");
@@ -2272,6 +2326,7 @@ module.exports = {
    * @param {{albumId?: string, id?: string, title?: string, artist?: string}} album
    */
   async getAlbumInfo(album) {
+    if (!album) return { isEnd: true, albumItem: {}, musicList: [] };
     const albumMid = album.albumId || album.id;
     // musicu AlbumSongList 官方直连（songInfo 归一化，封面/时长齐全）
     const fb = await fetchQQAlbumSongsOfficial(albumMid, 0, 100);
@@ -2283,6 +2338,9 @@ module.exports = {
           platform: PLATFORM,
           title: album.title || "未知专辑",
           artist: album.artist || "",
+          // v0.9.9：补封面（原 albumItem 无 artwork，专辑页占位）
+          artwork: buildCoverUrl(album.artwork || albumMid || ""),
+          coverImg: buildCoverUrl(album.artwork || albumMid || ""),
           description: "共 " + fb.data.length + " 首",
         },
         musicList: fb.data,
@@ -2300,6 +2358,7 @@ module.exports = {
    * @param {number} page 页码（每页 30 条）
    */
   async getMusicSheetInfo(sheet, page) {
+    if (!sheet || !sheet.id) return { isEnd: true, sheetItem: {}, musicList: [] };
     const begin = ((page || 1) - 1) * 30;
     const official = await fetchQQPlaylistOfficial(sheet.id, begin, 30);
     if (official && official.musicList.length) {
@@ -2338,7 +2397,7 @@ module.exports = {
         };
       }
     }
-    return { isEnd: true, musicList: [] };
+    return { isEnd: true, sheetItem: { id: String(sheet.id), platform: PLATFORM, title: sheet.title || "未知歌单" }, musicList: [] };
   },
 
   /**
@@ -2352,6 +2411,7 @@ module.exports = {
    * @param {string} category "album" 拉专辑，其他拉歌曲
    */
   async getArtistWorks(artist, page, category) {
+    if (!artist) return { isEnd: true, data: [] };
     const singerMid =
       artist._singerMid || artist.id || (artist.artist && artist.artist.id) || "";
     if (!singerMid) {
@@ -2412,6 +2472,7 @@ module.exports = {
    * @param {{id?: string, _singerMid?: string, name?: string, avatar?: string, artist?: {id?: string}}} artistItem 歌手对象
    */
   async getArtistInfo(artistItem) {
+    if (!artistItem) return {};
     const singerMid =
       artistItem._singerMid || artistItem.id || (artistItem.artist && artistItem.artist.id) || "";
     if (!singerMid) {
@@ -2663,6 +2724,7 @@ module.exports = {
    * @param {number} page 页码
    */
   async getTopListDetail(top, page) {
+    if (!top) return { isEnd: true, topListItem: {}, musicList: [] };
     const official = await fetchQQToplistDetailOfficial(
       top.id || 4,
       page || 1,
@@ -2701,7 +2763,7 @@ module.exports = {
         };
       }
     }
-    return { isEnd: true, musicList: [] };
+    return { isEnd: true, topListItem: { id: String(top.id || ""), platform: PLATFORM, title: top.title || "QQ音乐榜单" }, musicList: [] };
   },
 
   /**

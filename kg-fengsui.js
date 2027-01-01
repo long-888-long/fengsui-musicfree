@@ -1,10 +1,19 @@
 /**
- * kg-fengsui.js — 风誰·酷狗 插件 v0.8.1
+ * kg-fengsui.js — 风誰·酷狗 插件 v0.8.9
  * 风誰制作，仅供个人使用。二开自 Z·酷狗原版（wenshao 原作，
  * Super Z 反编译），原作者致谢保留。74520 解析兜底为第三方服务，
  * 作者 Yuyyy（https://linux.do/t/topic/3218803）。
  * 变更历史见仓库 CHANGELOG.md。公共层（竞速/冷却/缓存/74520/试听
  * 黑名单）由 shared/ 构建注入，模板见 kg-fengsui.template.js。
+ * v0.8.9（2027-01-01）：桌面+安卓双端深度自查小修——搜歌竞速
+ * 相关性优先（mobilecdn 先回但不沾关键词时等 complexsearch，
+ * 防《桥边姑娘 这世界好冰冷》被原唱版抢答）、歌手/榜单 hash
+ * 统一小写、榜单保留 album/privilege、时长未知短歌不再被
+ * 2MB 门禁误杀、歌手兜底不串无关歌、歌单导入分页拉全、
+ * 每日推荐空壳下线（中转已死、详情恒空）、歌词原文/翻译
+ * 共用同一候选、老 Hermes 不支持的 \p{L} 正则换显式区间、
+ * unescape 换手写 UTF-8、评论头像转 https、专辑搜索走 https、
+ * mobilecdn 请求统一 UA、getMusicInfo 缺封面时搜同首补全。
  * v0.8.1（2026-12-25）：补推荐歌单分类（复用官方歌单搜索，
  * 零新依赖）；播放/搜索链未动。
  * v0.8.0（2026-12-20）：瘦身第三台，公共层抽取+头日志外移，
@@ -307,7 +316,7 @@ function normalizeSong(raw) {
   title = title.replace(/\.(mp3|flac|wav|m4a|aac|ogg|ape)$/i, "");
 
   return {
-    id: String(raw.id || ""),
+    id: String(raw.id || "").toLowerCase(),
     platform: "风誰·酷狗",
     title: title || "未知歌曲",
     artist: artist || "未知歌手",
@@ -365,7 +374,7 @@ function normalizeKugouSingerSong(raw, fallbackArtist) {
   const cover =
     (raw.trans_param && raw.trans_param.union_cover) || raw.imgurl || "";
   return {
-    id: String(raw.hash || ""),
+    id: String(raw.hash || "").toLowerCase(),
     platform: "风誰·酷狗",
     title: title || "未知歌曲",
     artist: artist || "未知歌手",
@@ -388,6 +397,7 @@ async function fetchKugouSingerAvatar(singerId) {
   try {
     const response = await axios.get(KG_MOBILE + "/singer/info", {
       params: { singerid: singerId },
+      headers: { "User-Agent": KG_MOBILE_UA },
       timeout: 8000,
     });
     const img = response.data && response.data.data && response.data.data.imgurl;
@@ -405,6 +415,14 @@ async function fetchKugouSingerAvatar(singerId) {
 /** 去掉官方搜索返回里的 <em> 高亮标签 */
 function stripEm(str) {
   return String(str || "").replace(/<\/?em>/gi, "");
+}
+
+/** 标题归一化（不用 \p{L}：老 Hermes RN<0.75 不支持 Unicode
+ * 属性转义，正则字面量会 SyntaxError 致整插件加载失败） */
+function kgNormTitle(x) {
+  return String(x || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]+/g, "");
 }
 
 /**
@@ -832,11 +850,44 @@ async function searchMobileCdnKugouSong(keyword, page) {
  * @returns {Promise<{isEnd: boolean, data: Array} | null>}
  */
 async function searchOfficialKugouSong(keyword, page) {
-  const won = await raceFirstWithData([
-    searchComplexKugouSong(keyword, page),
-    searchMobileCdnKugouSong(keyword, page),
+  // v0.8.9 相关性优先：两腿结果排序差异大（mobilecdn 对
+  // 「歌名 歌手」常回原唱版、精确版不在前列），纯竞速谁先回
+  // 用谁会 nondeterministic 抢答错版。complexsearch 先回直接
+  // 用；mobilecdn 先回且前 5 条沾全部关键词才用，否则等
+  // complexsearch（其空/失败再落 mobilecdn）。单关键词不设防。
+  const complexP = searchComplexKugouSong(keyword, page).catch(() => null);
+  const mobileP = searchMobileCdnKugouSong(keyword, page).catch(() => null);
+  const tokens = String(keyword || "")
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+  const mobileRelevant = (res) =>
+    tokens.length < 2 ||
+    (res &&
+      Array.isArray(res.data) &&
+      res.data
+        .slice(0, 5)
+        .some((song) =>
+          tokens.every((t) =>
+            (String(song.title || "") + " " + String(song.artist || ""))
+              .toLowerCase()
+              .includes(t)
+          )
+        ));
+  const first = await Promise.race([
+    complexP.then((v) => ({ leg: "complex", v })),
+    mobileP.then((v) => ({ leg: "mobile", v })),
   ]);
-  return won && Array.isArray(won.data) && won.data.length ? won : null;
+  const hasData = (v) => v && Array.isArray(v.data) && v.data.length;
+  if (first.leg === "complex") {
+    if (hasData(first.v)) return first.v;
+    const m = await mobileP;
+    return hasData(m) ? m : null;
+  }
+  if (hasData(first.v) && mobileRelevant(first.v)) return first.v;
+  const c = await complexP;
+  if (hasData(c)) return c;
+  return hasData(first.v) ? first.v : null;
 }
 
 /**
@@ -847,7 +898,7 @@ async function searchKugouAlbum(keyword, page) {
   const pageNo = page || 1;
   try {
     const response = await axios.get(
-      "http://msearch.kugou.com/api/v3/search/album",
+      "https://msearch.kugou.com/api/v3/search/album",
       {
         params: {
           format: "json",
@@ -935,8 +986,24 @@ async function searchKugouSheet(keyword, page) {
 /** RSA PKCS#1 v1.5 公钥加密（big-integer 模幂），输出 256 位 hex */
 function kgRsaPkcs1EncryptHex(plain) {
   const msg = [];
-  const utf8 = unescape(encodeURIComponent(plain));
-  for (let i = 0; i < utf8.length; i++) msg.push(utf8.charCodeAt(i) & 0xff);
+  // 手写 UTF-8 编码（不用已废弃的 unescape，老 Hermes 兼容）
+  for (let i = 0; i < plain.length; i++) {
+    let cp = plain.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < plain.length) {
+      cp = 0x10000 + ((cp - 0xd800) << 10) + (plain.charCodeAt(++i) - 0xdc00);
+    }
+    if (cp < 0x80) msg.push(cp);
+    else if (cp < 0x800) msg.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    else if (cp < 0x10000)
+      msg.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    else
+      msg.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f)
+      );
+  }
   const k = 128;
   const psLen = k - msg.length - 3;
   const block = new Array(k).fill(0);
@@ -1208,9 +1275,13 @@ let kgOfficialFailStreak = 0;
  * content-range 兜底；两法探不到且元数据未验整首即拒绝。
  * 已知时长按 64kbps 下限（duration*8192）判，10 秒 flac 试听
  * 约 1MB、192 秒歌下限 1.57MB 可拦；时长未知下限 2MB。 */
-async function verifyKgFullTrack(url, song, metaVerified) {
+async function verifyKgFullTrack(url, song, metaVerified, knownDuration) {
   if (!url || isTrialAudioUrl(url)) return false;
-  const duration = Number(song && song.duration) || 0;
+  // v0.8.9：歌曲时长未知（历史/收藏）时用服务端 timeLength
+  // 当整首时长判体积下限，短歌（如 72 秒 1.16MB）不再被
+  // 2MB 兜底门禁误杀；两者都未知才用 2MB。
+  const duration =
+    Number(song && song.duration) || Number(knownDuration) || 0;
   let len = 0;
   try {
     const head = await axios.head(url, {
@@ -1332,7 +1403,7 @@ async function fetchKgOfficialMedia(song, quality) {
     // 仅服务端 timeLength 已验整首时允许探针失败放行。
     const metaVerified =
       timeLength > 60 && (duration <= 0 || timeLength >= duration * 0.5);
-    if (!(await verifyKgFullTrack(url, song, metaVerified))) return null;
+    if (!(await verifyKgFullTrack(url, song, metaVerified, timeLength))) return null;
 
     const actualQuality =
       bitRate >= 400000
@@ -1371,7 +1442,7 @@ async function fetchKgLegacyMedia(song) {
     if (timeLength > 0 && timeLength <= 60 && !(duration > 0 && duration <= 60)) return null;
     if (duration > 0 && timeLength > 0 && timeLength < duration * 0.5) return null;
     const meta = timeLength > 60 && (duration <= 0 || timeLength >= duration * 0.5);
-    if (!(await verifyKgFullTrack(url, song, meta))) return null;
+    if (!(await verifyKgFullTrack(url, song, meta, timeLength))) return null;
     return { url, headers, quality: "standard" };
   };
   const legacy = (async () => {
@@ -1435,58 +1506,61 @@ function krcToLrc(krcText) {
 }
 
 /**
- * 官方歌词兜底（v0.4.8 新增）
+ * 官方歌词（v0.8.9 原文/翻译共用候选）
  * lyrics.kugou.com search + download：fmt=lrc 直接给 base64 的 LRC；
  * 拿不到 lrc 时改下 fmt=krc，解开再转 LRC。失败返回 ""，不抛错。
  * @param {{id: string}} song 歌曲对象（id 为酷狗 hash）
  * @returns {Promise<string>} LRC 文本，无歌词返回 ""
  */
-async function fetchKugouLyricOfficial(song) {
+async function fetchKugouLyricBoth(song) {
   try {
+    const searchParams = { ver: 1, man: "yes", client: "pc", hash: song.id };
+    if (song.duration) searchParams.duration = song.duration * 1000;
     const searchRes = await axios.get("https://lyrics.kugou.com/search", {
-      params: { ver: 1, man: "yes", client: "pc", hash: song.id },
+      params: searchParams,
       timeout: 3000,
     });
     const cands = searchRes.data && searchRes.data.candidates;
-    if (!cands || !cands.length) return "";
-    // v0.8.2：候选按歌名+时长最接近选，不盲取第一条防串词
-    const normKg = (x) => String(x || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
-    const wantKg = normKg(song.title || song.name);
+    if (!cands || !cands.length) return null;
+    // 候选按歌名+时长最接近选，不盲取第一条防串词；原文与
+    // 翻译共用同一候选（v0.8.9 前两路各搜一次可能选到不同版）
+    const wantKg = kgNormTitle(song.title || song.name);
     const cand = cands.slice().sort((a, b) => {
-      const sa = (normKg(a.song) === wantKg ? 0 : 1) + (song.duration && a.duration ? Math.abs(a.duration / 1000 - song.duration) / 1000 : 0);
-      const sb = (normKg(b.song) === wantKg ? 0 : 1) + (song.duration && b.duration ? Math.abs(b.duration / 1000 - song.duration) / 1000 : 0);
+      const sa = (kgNormTitle(a.song) === wantKg ? 0 : 1) + (song.duration && a.duration ? Math.abs(a.duration / 1000 - song.duration) / 1000 : 0);
+      const sb = (kgNormTitle(b.song) === wantKg ? 0 : 1) + (song.duration && b.duration ? Math.abs(b.duration / 1000 - song.duration) / 1000 : 0);
       return sa - sb;
     })[0];
-    // 先试 fmt=lrc（直接给 base64 的 LRC）
-    try {
-      const dlRes = await axios.get("https://lyrics.kugou.com/download", {
-        params: { ver: 1, client: "pc", id: cand.id, accesskey: cand.accesskey, fmt: "lrc", charset: "utf8" },
-        timeout: 3000,
-      });
-      const dl = dlRes.data;
-      if (dl && dl.status === 200 && dl.content) {
-        const text = krcUtf8Decode(krcB64Decode(dl.content)).replace(/^\uFEFF/, "");
-        if (text.trim()) return text;
+    const dl = (fmt) =>
+      axios.get("https://lyrics.kugou.com/download", {
+        params: { ver: 1, client: "pc", id: cand.id, accesskey: cand.accesskey, fmt, charset: "utf8" },
+        timeout: fmt === "krc" ? 8000 : 3000,
+      }).then((r) => r.data).catch(() => null);
+    const translationP = dl("krc").then((d) => {
+      try {
+        return d && d.status === 200 && d.content
+          ? krcExtractTranslation(krcDecode(d.content))
+          : "";
+      } catch (e) {
+        return "";
       }
-    } catch (e) {
-      // lrc 失败，落到 krc
+    });
+    let rawLrc = "";
+    const lrcData = await dl("lrc");
+    if (lrcData && lrcData.status === 200 && lrcData.content) {
+      rawLrc = krcUtf8Decode(krcB64Decode(lrcData.content)).replace(/^\uFEFF/, "");
     }
-    // 再试 fmt=krc（解开转 LRC）
-    try {
-      const dlRes = await axios.get("https://lyrics.kugou.com/download", {
-        params: { ver: 1, client: "pc", id: cand.id, accesskey: cand.accesskey, fmt: "krc", charset: "utf8" },
-        timeout: 3000,
-      });
-      const dl = dlRes.data;
-      if (dl && dl.status === 200 && dl.content) {
-        return krcToLrc(krcDecode(dl.content));
+    if (!rawLrc.trim()) {
+      // lrc 拿不到时用 KRC 转 LRC（与翻译共用同一次下载结果需重下，
+      // 此路罕见；直接再下一次 krc 解原文）
+      const krcData = await dl("krc");
+      if (krcData && krcData.status === 200 && krcData.content) {
+        try { rawLrc = krcToLrc(krcDecode(krcData.content)); } catch (e) { rawLrc = ""; }
       }
-    } catch (e) {
-      // krc 也失败，返回空
     }
-    return "";
+    if (!rawLrc.trim()) return null;
+    return { rawLrc, translationP };
   } catch (e) {
-    return "";
+    return null;
   }
 }
 
@@ -1504,6 +1578,7 @@ async function fetchKugouSpecialSongs(listid, page, pagesize) {
   try {
     const response = await axios.get(KG_MOBILE + "/special/song", {
       params: { format: "json", specialid: listid, page: page || 1, pagesize: pagesize || 50 },
+      headers: { "User-Agent": KG_MOBILE_UA },
       timeout: 8000,
     });
     const d = (response.data && response.data.data) || {};
@@ -1517,6 +1592,28 @@ async function fetchKugouSpecialSongs(listid, page, pagesize) {
   } catch (e) {
     return null;
   }
+}
+
+/** 歌单全量拉取（导入/详情用）：每批 5 页并行，上限 20 页
+ * =1000 首；顺序保持，遇空页/isEnd 停。顺序拉 841 首实测
+ * 15.7 秒，并行后约 1/5。 */
+async function fetchAllKugouSpecialSongs(listid) {
+  const collected = [];
+  for (let start = 1; start <= 20; start += 5) {
+    const pages = [];
+    for (let pg = start; pg < start + 5 && pg <= 20; pg++) {
+      pages.push(fetchKugouSpecialSongs(listid, pg, 50));
+    }
+    const results = await Promise.all(pages);
+    let done = false;
+    for (const fb of results) {
+      if (!fb || !fb.data.length) { done = true; break; }
+      collected.push(...fb.data);
+      if (fb.isEnd) { done = true; break; }
+    }
+    if (done) break;
+  }
+  return collected;
 }
 
 /**
@@ -1596,6 +1693,7 @@ async function fetchKgRankList() {
   try {
     const response = await axios.get(KG_MOBILE + "/rank/list", {
       params: { version: 9108, plat: 0 },
+      headers: { "User-Agent": KG_MOBILE_UA },
       timeout: 8000,
     });
     const info = (response.data && response.data.data && response.data.data.info) || [];
@@ -1628,6 +1726,7 @@ async function fetchKgRankSongs(rankid, page) {
   try {
     const response = await axios.get(KG_MOBILE + "/rank/song", {
       params: { rankid, page: page || 1, pagesize: 100, version: 9108, plat: 0 },
+      headers: { "User-Agent": KG_MOBILE_UA },
       timeout: 10000,
     });
     const d = (response.data && response.data.data) || {};
@@ -1647,6 +1746,9 @@ async function fetchKgRankSongs(rankid, page) {
  * @returns {object} 归一化后的歌曲对象
  */
 function normalizeRankSong(s) {
+  // v0.8.9：保留 album_id/album_audio_id/privilege（raw 有，
+  // 此前丢弃致官方播放腿只能 hash-only 试）；id 由
+  // normalizeSong 统一小写
   return normalizeSong({
     id: s.hash || "",
     name: s.songname || "",
@@ -1654,6 +1756,9 @@ function normalizeRankSong(s) {
     cover: String(s.album_sizable_cover || "").replace("{size}", "240"),
     duration: (s.duration || 0) * 1000,
     album: "",
+    album_id: s.album_id || "",
+    album_audio_id: s.album_audio_id || "",
+    privilege: s.privilege || 0,
   });
 }
 
@@ -1793,7 +1898,7 @@ function formatKugouComment(c) {
   return {
     id: c.id,
     nickName: c.user_name || "未知用户",
-    avatar: c.user_pic || "",
+    avatar: toHttps(c.user_pic || ""),
     comment: c.content || "",
     like: like.likenum || like.count || 0,
     createAt: parseKgTime(c.addtime),
@@ -1843,13 +1948,19 @@ let dl74520Cookies = {};
 function captureDl74520Cookies(res) {
   try {
     const h = (res && res.headers) || {};
-    let sc = h["set-cookie"] || h["Set-Cookie"];
-    if (!sc) return;
-    if (!Array.isArray(sc)) sc = [sc];
+    const sc = h["set-cookie"] || h["Set-Cookie"];
+    // 只认数组形态（桌面 Node axios）：安卓 RN 若回合并字符串，宿主 Cookie 罐
+    // 本来就会自动带，手动捕获第一对再回传反而可能覆盖宿主罐丢其余 cookie。
+    if (!Array.isArray(sc)) return;
     for (const line of sc) {
       const pair = String(line).split(";")[0].trim();
       const eq = pair.indexOf("=");
-      if (eq > 0) dl74520Cookies[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+      if (eq > 0) {
+        const name = pair.slice(0, eq).trim();
+        const value = pair.slice(eq + 1).trim();
+        if (value) dl74520Cookies[name] = value;
+        else delete dl74520Cookies[name];
+      }
     }
   } catch (e) {}
 }
@@ -1924,6 +2035,7 @@ async function dl74520Login() {
         }
         return false;
       } catch (e) {
+        captureDl74520Cookies(e && e.response);
         // 429 限流：74520 腿冷却 60 秒，不再打
         if (httpStatusOf(e) === 429) {
           coolLeg("dl74520");
@@ -1955,6 +2067,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
   const map = DL74520_QUALITY[platform] || DL74520_QUALITY.qqmusic;
   const keys = map[quality] || map.standard;
   let tokenRetried = false;
+  let authRetried = false;
   try {
     if (!(await dl74520Login())) return null;
     for (let i = 0; i < keys.length; i++) {
@@ -1978,6 +2091,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
         const url = inner.url || inner.audio_url || d.url || d.audio_url || "";
         if (url) return { url, headers: {} };
       } catch (e) {
+        captureDl74520Cookies(e && e.response);
         const status = e && e.response && e.response.status;
         // 429 限流：冷却 60 秒并停掉剩余档位，不加重限流
         if (status === 429) {
@@ -1994,10 +2108,15 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
             continue;
           }
         }
-        // 档位 404 换下一档；401 会话过期则重登一次再试下一档
-        if (status === 401) {
+        // 档位 404 换下一档；401 会话过期重登后重试当前档一次
+        // （旧版 continue 跳过当前档，首选音质白白丢掉）
+        if (status === 401 && !authRetried) {
+          authRetried = true;
           dl74520LoggedIn = false;
-          if (await dl74520Login()) continue;
+          if (await dl74520Login()) {
+            i--;
+            continue;
+          }
         }
       }
     }
@@ -2006,10 +2125,10 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 }
 module.exports = {
   platform: "风誰·酷狗",
-  version: "0.8.8",
+  version: "0.8.9",
   author: "风誰",
   description:
-    "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/每日推荐/我的歌单/最近收听/云盘/歌单导入/评论/歌单详情（仅供个人使用）",
+    "风誰制作 · 酷狗概念版二开专用版：官方直连搜索/播放/多音质/歌词/榜单/推荐歌单/歌单导入/评论/歌单详情（仅供个人使用）",
   cacheControl: "no-cache",
   primaryKey: ["id"],
   supportedSearchType: ["music", "album", "artist", "sheet"],
@@ -2056,7 +2175,8 @@ module.exports = {
       try {
         const response = await axios.get(KG_MOBILE + "/search/singer", {
           params: { format: "json", keyword, page: pageNo, pagesize: pageSize, showtype: 1 },
-          timeout: 15000,
+          headers: { "User-Agent": KG_MOBILE_UA },
+          timeout: 8000,
         });
         const list = (response.data && Array.isArray(response.data.data))
           ? response.data.data
@@ -2212,46 +2332,15 @@ module.exports = {
    * 全失败返回 null，不抛错。
    */
   async getLyric(song) {
-    // v0.8.7：原文与翻译并行，翻译封顶1500ms不拖原文
-    const rawP = fetchKugouLyricOfficial(song);
-    let translation = "";
-    const transP = (async () => { try {
-      const searchParams = {
-        ver: 1,
-        man: "yes",
-        client: "pc",
-        hash: song.id,
-      };
-      // v0.4.5：歌曲对象里的 duration 已是秒，酷狗歌词接口要毫秒，×1000 还原
-      if (song.duration) searchParams.duration = song.duration * 1000;
-      const searchRes = await axios.get(
-        "https://lyrics.kugou.com/search",
-        { params: searchParams, timeout: 3000 }
-      );
-      const cands = searchRes.data && searchRes.data.candidates;
-      if (cands && cands.length) {
-        const normKg2=(x)=>String(x||"").toLowerCase().replace(/[^\p{L}\p{N}]+/gu,""); const wantKg2=normKg2(song.title||song.name); const cand=cands.slice().sort((a,b)=>((normKg2(a.song)===wantKg2?0:1)+(song.duration&&a.duration?Math.abs(a.duration/1000-song.duration)/1000:0))-((normKg2(b.song)===wantKg2?0:1)+(song.duration&&b.duration?Math.abs(b.duration/1000-song.duration)/1000:0)))[0];
-        const dlRes = await axios.get("https://lyrics.kugou.com/download", {
-          params: {
-            ver: 1,
-            client: "pc",
-            id: cand.id,
-            accesskey: cand.accesskey,
-            fmt: "krc",
-            charset: "utf8",
-          },
-          timeout: 8000,
-        });
-        const dl = dlRes.data;
-        if (dl && dl.status === 200 && dl.content) {
-          translation = krcExtractTranslation(krcDecode(dl.content));
-        }
-      }
-    } catch (e) { translation = ""; } return translation; })();
-    const rawLrc = await rawP;
-    if (!rawLrc) return null;
-    translation = await Promise.race([transP, new Promise(r=>setTimeout(()=>r(""),1500))]);
-    return { rawLrc, translation };
+    // v0.8.9：原文与翻译共用一次候选搜索并行下载，
+    // 翻译封顶 1500ms 不拖原文；全失败返回 null 不抛错
+    const both = await fetchKugouLyricBoth(song);
+    if (!both) return null;
+    const translation = await Promise.race([
+      both.translationP,
+      new Promise((r) => setTimeout(() => r(""), 1500)),
+    ]);
+    return { rawLrc: both.rawLrc, translation };
   },
 
   /**
@@ -2431,16 +2520,36 @@ module.exports = {
         duration: Math.floor((data.duration || 0) / 1000),
       };
     }
-    // 兜底：回填输入歌曲自身信息
-    return {
-      id: String(song.id || ""),
+    // v0.8.9：缺封面/时长且有歌名时搜同首歌按 hash 对上补全
+    // （历史/收藏歌曲常只有 id+歌名，此前恒回空封面）
+    const base = {
+      id: String(song.id || "").toLowerCase(),
       platform: "风誰·酷狗",
       title: song.title || "未知歌曲",
       artist: song.artist || "未知歌手",
       album: song.album || "",
       artwork: song.artwork || "",
       duration: song.duration || 0,
+      _albumId: String(song._albumId || ""),
+      _albumAudioId: String(song._albumAudioId || ""),
+      _privilege: Number(song._privilege) || 0,
     };
+    if ((!base.artwork || !base.duration) && song.title) {
+      try {
+        const kw = song.artist ? song.title + " " + song.artist : song.title;
+        const res = await searchOfficialKugouSong(kw, 1);
+        const hit = res && res.data.find((x) => x.id === base.id);
+        if (hit) {
+          base.artwork = base.artwork || hit.artwork || "";
+          base.album = base.album || hit.album || "";
+          base.duration = base.duration || hit.duration || 0;
+          base._albumId = base._albumId || hit._albumId || "";
+          base._albumAudioId = base._albumAudioId || hit._albumAudioId || "";
+          base._privilege = base._privilege || hit._privilege || 0;
+        }
+      } catch (e) {}
+    }
+    return base;
   },
 
   // v0.8.1 推荐歌单：酷狗公开推荐接口已下线，复用官方歌单搜索
@@ -2465,122 +2574,12 @@ module.exports = {
    * 注意：未登录情况下 user_playlist 接口可能失败，此时只返回个性推荐
    */
   async getTopLists() {
-    // v0.4.9：榜单封面——每日推荐/最近收听/云盘补封面，新增官方榜单分组。
-    // 五路并行拉取（各带超时、失败留空），互不阻塞；封面拿不到只留空，不影响列表。
-    const [recomCover, historyCover, cloudCover, ranks, userPlaylists] =
-      await Promise.all([
-        // 每日推荐封面：取推荐列表首歌封面
-        (async () => {
-          try {
-            const b = await callKgProxy({ action: "recom" }, 10000);
-            const first =
-              b && b.code === 0 && Array.isArray(b.data && b.data.songs)
-                ? b.data.songs[0]
-                : null;
-            return first ? normalizeSong(first).artwork || "" : "";
-          } catch (e) {
-            return "";
-          }
-        })(),
-        // 最近收听封面：历史只有 name/artist/hash，取首歌详情补封面
-        (async () => {
-          try {
-            const b = await callKgProxy({ action: "user_history" }, 10000);
-            const first =
-              b && b.code === 0 && Array.isArray(b.data && b.data.songs)
-                ? b.data.songs[0]
-                : null;
-            if (!first || !first.hash) return "";
-            const info = await this.getMusicInfo({ id: String(first.hash) });
-            return (info && info.artwork) || "";
-          } catch (e) {
-            return "";
-          }
-        })(),
-        // 我的云盘封面：取云盘列表首歌封面；上传文件本身无封面时搜同首歌补
-        (async () => {
-          try {
-            const b = await callKgProxy(
-              { action: "user_cloud", page: 1, pagesize: 50 },
-              10000
-            );
-            const list =
-              b && b.code === 0 && Array.isArray(b.data && b.data.songs)
-                ? b.data.songs
-                : [];
-            const first = list[0] || null;
-            if (first && first.cover) return toHttps(first.cover);
-            return await resolveKgCloudCover(list);
-          } catch (e) {
-            return "";
-          }
-        })(),
-        // 酷狗官方榜单（TOP500/飙升榜/热歌榜等，带封面）
-        fetchKgRankList(),
-        // 用户歌单（需要登录态，失败则跳过）
-        // v0.4.8：网络失败也不抛错，只返回个性推荐
-        callKgProxy({ action: "user_playlist", page: 1, pagesize: 30 }, 10000),
-      ]);
-
-    const groups = [
-      {
-        title: "个性推荐",
-        data: [
-          {
-            title: "每日推荐",
-            id: "recom",
-            description: "酷狗概念版每日推荐 30 首",
-            coverImg: recomCover,
-            artwork: recomCover,
-          },
-        ],
-      },
-    ];
-
-    // 酷狗官方榜单（带封面）
-    if (ranks.length) {
-      groups.push({
-        title: "酷狗榜单",
-        data: ranks,
-      });
-    }
-
-    const body = userPlaylists;
-    if (
-      body &&
-      body.code === 0 &&
-      body.data &&
-      Array.isArray(body.data.list) &&
-      body.data.list.length
-    ) {
-      groups.push({
-        title: "我的音乐",
-        data: [
-          {
-            title: "最近收听",
-            id: "history",
-            description: "酷狗概念版最近收听",
-            coverImg: historyCover,
-            artwork: historyCover,
-          },
-          {
-            title: "我的云盘",
-            id: "cloud",
-            description: "酷狗概念版我的云盘",
-            coverImg: cloudCover,
-            artwork: cloudCover,
-          },
-        ].concat(
-          body.data.list.map((pl) => ({
-            title: pl.name || "未命名歌单",
-            id: "pl:" + String(pl.id),
-            description: "共 " + (pl.count || 0) + " 首",
-            coverImg: toHttps(pl.pic),
-          }))
-        ),
-      });
-    }
-    return groups;
+    // v0.8.9：每日推荐/最近收听/云盘/我的歌单依赖已死中转，
+    // 此前每日推荐恒显示但详情恒空、无封面（空壳入口）。
+    // 下线空壳，只留官方榜单；已保存的伪歌单详情仍走
+    // getTopListDetail 原分支（空结果，不崩）。
+    const ranks = await fetchKgRankList();
+    return ranks.length ? [{ title: "酷狗榜单", data: ranks }] : [];
   },
 
   /**
@@ -2720,10 +2719,11 @@ module.exports = {
         page += 1;
       }
       // v0.4.8：中转一首没拉到时走官方 special/song 兜底
+      // v0.8.9：分页拉全，上限 20 页=1000 首（此前只回前 50 首）
       if (!allSongs.length) {
-        const fb = await fetchKugouSpecialSongs(listid, 1, 50);
-        if (fb && fb.data.length) {
-          return withKgTopCover(sheet, fb.data, { isEnd: true });
+        const collected = await fetchAllKugouSpecialSongs(listid);
+        if (collected.length) {
+          return withKgTopCover(sheet, collected, { isEnd: true });
         }
       }
       return withKgTopCover(sheet, allSongs, { isEnd: true });
@@ -2821,11 +2821,11 @@ module.exports = {
     }
 
     // v0.4.8：中转一首没拉到时走官方 special/song 兜底（listid 即 specialid）
+    // v0.8.9：分页拉全（此前只回前 50 首，841 首歌单被截断），
+    // 上限 20 页=1000 首防无限拉
     if (!allSongs.length && listid) {
-      const fb = await fetchKugouSpecialSongs(listid, 1, 50);
-      if (fb && fb.data.length) {
-        return fb.data;
-      }
+      const collected = await fetchAllKugouSpecialSongs(listid);
+      if (collected.length) return collected;
     }
 
     return allSongs.length ? allSongs : null;
@@ -2854,6 +2854,7 @@ module.exports = {
         try {
           const response = await axios.get(KG_MOBILE + "/singer/album", {
             params: { format: "json", singerid: singerId, page: pageNo, pagesize: pageSize },
+            headers: { "User-Agent": KG_MOBILE_UA },
             timeout: 10000,
           });
           const d = (response.data && response.data.data) || {};
@@ -2882,6 +2883,7 @@ module.exports = {
     try {
       const response = await axios.get(KG_MOBILE + "/singer/song", {
         params: { format: "json", singerid: singerId, page: pageNo, pagesize: pageSize },
+        headers: { "User-Agent": KG_MOBILE_UA },
         timeout: 10000,
       });
       const d = (response.data && response.data.data) || {};
@@ -2899,13 +2901,18 @@ module.exports = {
       // 官方失败，落到搜歌过滤兜底
     }
     // 兜底：官方搜歌按歌手名过滤，只取该歌手的歌
+    // v0.8.9：过滤不到就回空，不再拿无关歌曲充数（歌手 id
+    // 无效/无作品时此前会串一页别人的歌）；多歌手分隔符全认
     if (name) {
       const fb = await searchOfficialKugouSong(name, pageNo);
       if (fb && fb.data.length) {
-        const mine = fb.data.filter(
-          (s) => String(s.artist || "").split("/")[0].trim() === name.trim()
+        const mine = fb.data.filter((s) =>
+          String(s.artist || "")
+            .split(/[/、,&]/)
+            .map((x) => x.trim())
+            .includes(name.trim())
         );
-        return { isEnd: fb.isEnd, data: mine.length ? mine : fb.data.slice(0, pageSize) };
+        return { isEnd: fb.isEnd, data: mine };
       }
     }
     return { isEnd: true, data: [] };
@@ -2928,6 +2935,7 @@ module.exports = {
     try {
       const response = await axios.get(KG_MOBILE + "/singer/info", {
         params: { singerid: singerId },
+        headers: { "User-Agent": KG_MOBILE_UA },
         timeout: 10000,
       });
       const d = (response.data && response.data.data) || {};
@@ -2969,6 +2977,7 @@ module.exports = {
         const [searchRes, songsRes] = await Promise.all([
           axios.get(KG_MOBILE + "/search/singer", {
             params: { format: "json", keyword: name, page: 1, pagesize: 5, showtype: 1 },
+            headers: { "User-Agent": KG_MOBILE_UA },
             timeout: 8000,
           }).catch(() => null),
           searchOfficialKugouSong(name, 1),
@@ -3016,6 +3025,8 @@ module.exports = {
     // 主路：官方 album/song
     const official = await fetchKugouAlbumSongs(albumId, page || 1, 50);
     if (official && official.data.length) {
+      // album/song 不给 album_name，用专辑名回填歌曲 album 字段
+      official.data.forEach((x) => { if (!x.album) x.album = albumItem.title; });
       return {
         isEnd: official.isEnd,
         albumItem,
@@ -3054,6 +3065,6 @@ module.exports = {
         musicList: fb.data,
       };
     }
-    return { isEnd: true, albumItem: {}, musicList: [] };
+    return { isEnd: true, albumItem, musicList: [] };
   },
 };

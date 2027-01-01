@@ -1,9 +1,16 @@
 /**
- * kw-fengsui.js — 风誰·酷我 插件 v0.5.5
+ * kw-fengsui.js — 风誰·酷我 插件 v0.5.9
  * 风誰制作，仅供个人使用。二开自 Z·酷我原版（wenshao 原作，
  * Super Z 反编译），原作者致谢保留。
  * 变更历史见仓库 CHANGELOG.md。竞速公共层由 shared/ 构建注入，
  * 模板见 kw-fengsui.template.js。
+ * v0.5.9（2027-01-01）：桌面+安卓双端深度自查小修——r.s
+ * http 延迟腿 https 已胜出不再开火（原每搜必双打）；海棠
+ * url:"None" 等非 http 串直接拒；歌词 ti 归一化去掉
+ * \p{L} Unicode 属性转义（老 Hermes 解析风险）；补
+ * getArtistInfo；getMusicInfo 兜底回全字段；导入歌单改
+ * bd-api UTF-8 元信息优先（安卓 GBK 解码风险）；推荐标签
+ * 只留 digest=10000（43 专区 er.s/wapi 双死、点了必空）。
  * v0.5.0（2026-12-20）：瘦身第四台，竞速内联抽成公共层
  * raceMediaLegs 同名同签名调用+头日志外移，只动结构不动行为；
  * isKwTrialUrl fail-closed 试听门禁原样保留、不合并不动。
@@ -846,7 +853,12 @@ function normalizeKwRsArtist(raw) {
 async function fetchKwRs(params) {
   const allParams = Object.assign({}, KW_RS_COMMON, params);
   const one=(base)=>axios.get(base,{params:allParams,headers:{"User-Agent":UA,Referer:"https://www.kuwo.cn/"},timeout:4000}).then(resp=>{const b=typeof resp.data==="string"?JSON.parse(resp.data):resp.data;if(b&&typeof b==="object")return b;throw new Error("bad");});
-  try{return await Promise.any([one(KW_RS),new Promise((res,rej)=>setTimeout(()=>one(KW_RS_HTTP).then(res,rej),700))]);}catch(e){return null;}
+  // v0.5.9：https 700ms 内已回（成败都算）就不再打 http 腿，
+  // 原实现定时器无条件开火、每搜必双打 r.s；https 慢/挂才 hedge。
+  let settled=false;
+  const httpsLeg=one(KW_RS).then(v=>{settled=true;return v;},e=>{settled=true;throw e;});
+  const httpLeg=new Promise((res,rej)=>setTimeout(()=>{if(settled){rej(new Error("hedge-skip"));}else{one(KW_RS_HTTP).then(res,rej);}},700));
+  try{return await Promise.any([httpsLeg,httpLeg]);}catch(e){return null;}
 }
 
 
@@ -1403,6 +1415,31 @@ async function fetchKwBdPlaylist(pid, pageNo) {
 
 
 /**
+ * v0.5.9：bd-api 歌单元信息（UTF-8 JSON）。导入歌单优先
+ * 走它：pl.svc 是 GBK，桌面 Node TextDecoder("gbk") 没问题，
+ * 安卓 Hermes 的 TextDecoder 只认 utf-8、回落解码标题会乱码。
+ * @param {string} pid 歌单纯数字 id
+ * @returns {Promise<object|null>} info 对象或 null
+ */
+async function fetchKwBdPlaylistInfo(pid) {
+  try {
+    const resp = await axios.get(
+      KW_BD_API + "/info/" + encodeURIComponent(pid),
+      {
+        params: { reqId: kwBdReqId(), source: 4 },
+        headers: { plat: "h5", "User-Agent": UA },
+        timeout: 8000,
+      }
+    );
+    const body = resp.data || {};
+    return Number(body.code) === 200 && body.data ? body.data : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+
+/**
  * 评论主路（v0.4.0 修通）：ncomment.kuwo.cn/com.s 官方 App
  * 接口，完整参数集缺一不可（少 aapiver/f/uid 任一即 code
  * 600，2026-12-12 实测）；start/count 翻页（start =
@@ -1553,7 +1590,9 @@ async function fetchKwHaitangUrl(song, quality, levelOverride) {
   const code = Number(body.code);
   if (code === 200) kwHaitangFailStreak = 0; // 端点活着，恢复 hedge
   else if (code === 400 || code === 404 || code >= 500) kwHaitangFailStreak++;
-  if (code !== 200 || typeof url !== "string" || !url) {
+  // v0.5.9：假 id 时海棠回 code 200 + url:"None"，非 http(s)
+  // 串直接拒，免得试听门禁拿无效 URL 空探 HEAD/Range 三次
+  if (code !== 200 || typeof url !== "string" || !/^https?:\/\//i.test(url)) {
     return null;
   }
   // 加密 .mflac 播不了（带 query 也算），跳过落 mobi.s
@@ -1719,7 +1758,7 @@ function setCachedMediaUrl(key, value) {
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.5.8",
+  version: "0.5.9",
 
   primaryKey: ["id"],
 
@@ -1936,7 +1975,7 @@ module.exports = {
       const official = await fetchKwOfficialLyric(rid);
       if (official) {
         const tiM = official.match(/\[ti:([^\]]*)\]/);
-        const norm = (x) => String(x || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+        const norm = (x) => String(x || "").toLowerCase().replace(/[^a-z0-9\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff]+/g, ""); // v0.5.9 不用 \p{L} 属性转义，老 Hermes 可能解析不了整文件
         // v0.5.8：[ti:] 为空是上游没填标题、不是串位，只在 ti 非空时门禁（实测《桥边姑娘》空 ti 被误杀）
         if (tiM && norm(tiM[1]) && song.title && norm(tiM[1]) !== norm(song.title)) return null;
         return {
@@ -1958,7 +1997,16 @@ module.exports = {
     // v0.4.2：原走已死 FreeAPI /song/{id}（25 秒超时堵播放页），
     // 改官方 r.s 按歌名回查同 id 补封面/专辑/时长；已有封面
     // 直接回填不发请求。永不抛错，失败回已有封面。
-    const fallback = { artwork: upgradeKwCover((song && song.artwork) || "") };
+    // v0.5.9：兜底回全字段，原只回 {artwork}，宿主若整对象替换会丢标题/歌手
+    const fallback = {
+      id: String((song && song.id) || ""),
+      platform: "风誰·酷我",
+      title: (song && song.title) || "未知歌曲",
+      artist: (song && song.artist) || "未知歌手",
+      album: (song && song.album) || "",
+      artwork: upgradeKwCover((song && song.artwork) || ""),
+      duration: Math.floor(Number(song && song.duration) || 0),
+    };
     try {
       if (song && song.artwork && song.duration) {
         return {
@@ -2067,7 +2115,7 @@ module.exports = {
    * @returns {Promise<{isEnd: boolean, musicList: Array, coverImg: string, artwork: string, sheetItem: object, topListItem: object}>}
    */
   async getTopListDetail(sheet, pageNo) {
-    const sheetId = String(sheet.id || "");
+    const sheetId = String((sheet && sheet.id) || "");
     if (sheetId.indexOf("kwbang:") !== 0) {
       return { isEnd: true, musicList: [] };
     }
@@ -2132,7 +2180,7 @@ module.exports = {
    * @returns {Promise<{isEnd: boolean, musicList: Array, sheetItem: object}>}
    */
   async getMusicSheetInfo(sheet, page) {
-    const rawId = String(sheet.id || "");
+    const rawId = String((sheet && sheet.id) || "");
     if (rawId.indexOf("kwbang:") === 0) {
       const d = await this.getTopListDetail(sheet, page);
       return {
@@ -2177,8 +2225,8 @@ module.exports = {
             id: rawId,
             title,
             artist:
-              he.decode(String(info.creatorName || "")).trim() ||
               sheet.artist ||
+              he.decode(String(info.creatorName || "")).trim() ||
               "",
             artwork: pic,
             description:
@@ -2261,7 +2309,18 @@ module.exports = {
       body = null;
     }
     if (!body || !Array.isArray(body.musiclist)) {
-      return { isEnd: true, albumItem: {}, musicList: [] };
+      return {
+        isEnd: true,
+        albumItem: {
+          id: "kwalbum:" + albumid,
+          platform: "风誰·酷我",
+          title: (album && album.title) || "未知专辑",
+          artist: (album && album.artist) || "",
+          artwork: upgradeKwCover((album && album.artwork) || ""),
+          description: (album && album.description) || "",
+        },
+        musicList: [],
+      };
     }
     const songs = body.musiclist.map(normalizeKwRsSong).filter(Boolean);
     // 专辑内歌曲继承专辑封面（albumItem.artwork ?? res.img）
@@ -2367,6 +2426,69 @@ module.exports = {
 
 
   /**
+   * 歌手详情（v0.5.9 新增，补齐四家一致性：原酷我缺此方法，
+   * 宿主若不判空直接调用会抛 TypeError、歌手页头部也拿不到
+   * 头像/简介/热门歌）。头像/简介优先用搜索结果已带的，缺了
+   * 按名字回查 r.s 歌手搜索同 id 补；热门歌取作品第一页前
+   * 10 首。id 保持 kwartist: 前缀，getArtistWorks 两形态都认。
+   * 永不抛错，失败回传入对象归一化形状。
+   * @param {{id?: string, title?: string, name?: string, artwork?: string, avatar?: string, description?: string}} artistItem 歌手对象
+   */
+  async getArtistInfo(artistItem) {
+    const item = artistItem || {};
+    const rawId = String(item.id || "");
+    const artistid = rawId.replace(/^kwartist:/, "");
+    const name = String(item.name || item.title || item.artist || "").trim();
+    let artwork = upgradeKwCover(item.avatar || item.artwork || "");
+    let description = String(item.description || "");
+    if (artistid && name && (!artwork || !description)) {
+      try {
+        const body = await fetchKwRs({
+          all: name,
+          ft: "artist",
+          pn: 0,
+          rn: KW_RS_PAGE_SIZE,
+        });
+        const list = body && Array.isArray(body.abslist) ? body.abslist : [];
+        const hit = list
+          .map(normalizeKwRsArtist)
+          .filter(Boolean)
+          .find((x) => x.id === "kwartist:" + artistid);
+        if (hit) {
+          if (!artwork) artwork = hit.artwork || "";
+          if (!description) description = hit.description || "";
+        }
+      } catch (e) {}
+    }
+    let musicList = [];
+    if (artistid) {
+      try {
+        const works = await this.getArtistWorks(
+          { id: rawId || artistid, title: name },
+          1,
+          "music"
+        );
+        musicList = (works.data || []).slice(0, 10);
+      } catch (e) {}
+    }
+    // 仅 id 进来时用热门歌的歌手名补名字
+    const finalName =
+      name || (musicList[0] && musicList[0].artist) || "未知歌手";
+    return {
+      id: rawId || (artistid ? "kwartist:" + artistid : ""),
+      platform: "风誰·酷我",
+      name: finalName,
+      title: finalName,
+      artist: finalName,
+      avatar: artwork,
+      artwork,
+      description,
+      musicList,
+    };
+  },
+
+
+  /**
    * 导入歌单（v0.3.0 新增）
    * 解析三形态输入（网页链接 / H5 链接 / 纯数字 id），
    * 元信息走 pl.svc，返回歌单 stub；歌曲由
@@ -2377,6 +2499,18 @@ module.exports = {
   async importMusicSheet(input) {
     const pid = parseKwPlaylistId(input);
     if (!pid) return null;
+    // v0.5.9：bd-api UTF-8 元信息优先，pl.svc(GBK) 兜底
+    const bdInfo = await fetchKwBdPlaylistInfo(pid);
+    if (bdInfo && bdInfo.name) {
+      return {
+        id: "kwlist:" + pid,
+        platform: "风誰·酷我",
+        title: he.decode(String(bdInfo.name)).trim() || "酷我歌单",
+        artist: he.decode(String(bdInfo.creatorName || "")).trim(),
+        artwork: kwImageUrl(bdInfo.pic || ""),
+        description: he.decode(String(bdInfo.description || "")).slice(0, 200),
+      };
+    }
     let meta = null;
     try {
       meta = await fetchKwPlaylistMeta(pid);
@@ -2427,7 +2561,9 @@ module.exports = {
             title: String(t.name || ""),
             digest: String(t.digest || ""),
           }))
-          .filter((t) => t.id && t.title),
+          // v0.5.9：digest=43 的 18 个专区标签 er.s 回 error、
+          // getTagPlayList 回 total 0，双路皆死，不展示点了必空的标签
+          .filter((t) => t.id && t.title && t.digest === "10000"),
       }))
       .filter((g) => g.title && g.data.length);
     return {
