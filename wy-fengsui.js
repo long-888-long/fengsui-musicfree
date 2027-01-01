@@ -775,8 +775,11 @@ const WY_TOP_COVERS = {
 // 可解析；酷狗 VIP 歌四档全 404（非 VIP 可解析）。for_play=true 播放
 // 解析不扣当日下载额度（100/天）。解析只靠登录会话 Cookie，
 // 现需带首页发的 X-Client-Token（2026-12-13 起）。账号密码填在插件设置的 userVariables 里；
-// 不填则本层静默跳过，不影响原有播放链。登录会话由宿主 App 的网络层
-// 自动带 Cookie，插件只需调登录接口。
+// 不填则本层静默跳过，不影响原有播放链。登录会话靠 Cookie：手机端
+// 宿主网络层自动带，桌面版 1.0.2 插件 axios 是 Node 版无 Cookie 罐
+// （2027-01-01 实查宿主源码 legacyPluginAxios），登录 Set-Cookie 会被
+// 丢弃、解析恒 401。故插件手动捕获 Set-Cookie 并在后续请求回传，
+// 手机端捕获不到时仍靠宿主自动带，互不影响。
 const DL74520_BASE = "https://dl.74520.xyz";
 const DL74520_LOGIN = DL74520_BASE + "/api/auth/login";
 const DL74520_RESOLVE = DL74520_BASE + "/api/music/resolve";
@@ -798,6 +801,27 @@ let dl74520LoginPromise = null;
 // 令牌短时有效：缓存复用，遇 403 强制刷新一次再重试。
 let dl74520Token = "";
 let dl74520TokenPromise = null;
+// 手动 Cookie 罐（桌面版无罐时靠它保登录会话）：name -> value
+let dl74520Cookies = {};
+
+function captureDl74520Cookies(res) {
+  try {
+    const h = (res && res.headers) || {};
+    let sc = h["set-cookie"] || h["Set-Cookie"];
+    if (!sc) return;
+    if (!Array.isArray(sc)) sc = [sc];
+    for (const line of sc) {
+      const pair = String(line).split(";")[0].trim();
+      const eq = pair.indexOf("=");
+      if (eq > 0) dl74520Cookies[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+    }
+  } catch (e) {}
+}
+
+function dl74520CookieHeader() {
+  const parts = Object.keys(dl74520Cookies).map((k) => k + "=" + dl74520Cookies[k]);
+  return parts.length ? parts.join("; ") : "";
+}
 
 async function fetchDl74520Token(force) {
   if (dl74520Token && !force) return dl74520Token;
@@ -808,7 +832,9 @@ async function fetchDl74520Token(force) {
         timeout: 6000,
         headers: { "User-Agent": DL74520_UA },
         responseType: "text",
+        withCredentials: true,
       });
+      captureDl74520Cookies(res);
       const html = typeof res.data === "string" ? res.data : JSON.stringify(res.data || "");
       const m = html.match(/name="x-client-token"\s+content="([^"]+)"/);
       if (m && m[1]) dl74520Token = m[1];
@@ -824,6 +850,8 @@ async function dl74520Headers(forceToken) {
   const token = await fetchDl74520Token(forceToken);
   const headers = { "User-Agent": DL74520_UA, Referer: DL74520_BASE + "/" };
   if (token) headers["X-Client-Token"] = token;
+  const cookie = dl74520CookieHeader();
+  if (cookie) headers["Cookie"] = cookie;
   return headers;
 }
 
@@ -851,8 +879,9 @@ async function dl74520Login() {
         const res = await axios.post(
           DL74520_LOGIN,
           { account: creds.account, password: creds.password },
-          { timeout: 6000, headers: await dl74520Headers(attempt > 0) }
+          { timeout: 6000, headers: await dl74520Headers(attempt > 0), withCredentials: true }
         );
+        captureDl74520Cookies(res);
         if (res && res.status === 200) {
           dl74520LoggedIn = true;
           return true;
@@ -906,7 +935,8 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
         };
         // media_mid 必须是真 strMediaMid，等于 song_id 的是 songmid 冒充，不传（QQ 0.8.4 修复点）
         if (extra && extra.mediaMid && extra.mediaMid !== String(songId)) body.media_mid = extra.mediaMid;
-        const res = await axios.post(DL74520_RESOLVE, body, { timeout: 6000, headers: await dl74520Headers(false) });
+        const res = await axios.post(DL74520_RESOLVE, body, { timeout: 6000, headers: await dl74520Headers(false), withCredentials: true });
+        captureDl74520Cookies(res);
         const d = res && res.data;
         const inner = (d && d.data) || {};
         const url = inner.url || inner.audio_url || d.url || d.audio_url || "";
@@ -941,7 +971,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.4.8",
+  version: "0.4.9",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
