@@ -1719,7 +1719,7 @@ function setCachedMediaUrl(key, value) {
 module.exports = {
   platform: "风誰·酷我",
 
-  version: "0.5.7",
+  version: "0.5.8",
 
   primaryKey: ["id"],
 
@@ -1937,7 +1937,8 @@ module.exports = {
       if (official) {
         const tiM = official.match(/\[ti:([^\]]*)\]/);
         const norm = (x) => String(x || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
-        if (tiM && song.title && norm(tiM[1]) !== norm(song.title)) return null;
+        // v0.5.8：[ti:] 为空是上游没填标题、不是串位，只在 ti 非空时门禁（实测《桥边姑娘》空 ti 被误杀）
+        if (tiM && norm(tiM[1]) && song.title && norm(tiM[1]) !== norm(song.title)) return null;
         return {
           rawLrc: tiM ? official : "[ti:" + (song.title || "") + "]\n[ar:" + (song.artist || "") + "]\n" + official,
           translation: extractKwTranslation(official),

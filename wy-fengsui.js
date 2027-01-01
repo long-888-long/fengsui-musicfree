@@ -941,7 +941,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.4.7",
+  version: "0.4.8",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
@@ -1233,7 +1233,8 @@ module.exports = {
           if (!stripped) translation = "";
           const tiM = rawLrc.match(/\[ti:([^\]]*)\]/);
           const norm = (x) => String(x || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
-          if (tiM && song.title && norm(tiM[1]) !== norm(song.title)) return { rawLrc: "" };
+          // v0.4.8：[ti:] 为空不是串位，只在 ti 非空时门禁（与酷我同款误杀）
+          if (tiM && norm(tiM[1]) && song.title && norm(tiM[1]) !== norm(song.title)) return { rawLrc: "" };
           return {
             rawLrc: tiM ? rawLrc : "[ti:" + (song.title || "") + "]\n[ar:" + (song.artist || "") + "]\n" + rawLrc,
             translation,
