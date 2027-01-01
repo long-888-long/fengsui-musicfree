@@ -1,11 +1,14 @@
 /**
- * wy-fengsui.js — 风誰·网易云 插件 v0.4.10
+ * wy-fengsui.js — 风誰·网易云 插件 v0.4.11
  * 风誰制作，仅供个人使用。二开自 Z·网易云原版（wenshao 原作，
  * Super Z 反编译），原作者致谢保留。74520 解析兜底为第三方服务，
  * 作者 Yuyyy（https://linux.do/t/topic/3218803）。
  * 变更历史见仓库 CHANGELOG.md。公共层（竞速/冷却/缓存/74520/试听
  * 黑名单）由 shared/ 构建注入，模板见 wy-fengsui.template.js。
  * v0.4.1（2026-12-21）：新增官方 weapi 播放腿（海棠下线补位）。
+ * v0.4.11（2027-01-01）：74520 诊断加固——失败真因透传抛错
+ * （账号错/令牌/超时/网络不通分开报）、两档并行、超时放宽、
+ * 竞速 deadline 12s→20s 给 74520 腿留足时间。
  * v0.4.10（2027-01-01 桌面+安卓深度自查）：官方接口统一带
  * Cookie os=pc（不带歌单只回 10 首预览、专辑回 -462 风控）；
  * 歌单截断时 v6 端点 trackIds 批量补全；封面/头像统一缩图
@@ -898,6 +901,43 @@ let dl74520Token = "";
 let dl74520TokenPromise = null;
 // 手动 Cookie 罐（桌面版无罐时靠它保登录会话）：name -> value
 let dl74520Cookies = {};
+// 诊断透传（2027-01-01）：失败不再静默吞成「暂无音源」，把 74520 腿的
+// 真因（账号错/令牌/超时/网络不通/限流）记下来，由 getMediaSource
+// 拼进抛错信息，用户一看就知道卡在哪。成功即清。
+let dl74520LastError = "";
+let dl74520Stage = "";
+let dl74520TokenNetFail = false; // 首页都连不上时别再打登录，诊断保留网络真因 // 当前进行阶段：取令牌/登录/解析；竞速 deadline 砍腿时报超时
+function dl74520Diag() {
+  if (dl74520LastError) return dl74520LastError;
+  if (dl74520Stage) return dl74520Stage + "超时未返回（网络慢或到 dl.74520.xyz 不通）";
+  return "";
+}
+function dl74520ServerMsg(e) {
+  try {
+    const d = e && e.response && e.response.data;
+    const m = d && (d.message || d.msg || d.error);
+    return m ? String(m).slice(0, 40) : "";
+  } catch (err) {
+    return "";
+  }
+}
+// 把 axios 错误分类成人话：stage 如「74520 登录」
+function dl74520Classify(e, stage) {
+  const status = e && e.response && e.response.status;
+  const code = (e && e.code) || "";
+  const msg = String((e && e.message) || "");
+  if (code === "ECONNABORTED" || /timeout/i.test(msg)) {
+    return stage + "超时（网络慢或到 dl.74520.xyz 不通）";
+  }
+  if (!status) return stage + "网络不通（到 dl.74520.xyz 连不上）";
+  const serverMsg = dl74520ServerMsg(e);
+  const suffix = serverMsg ? "：" + serverMsg : "";
+  if (status === 401) return stage + "401（账号或密码错误/会话失效）" + suffix;
+  if (status === 403) return stage + "403（访问令牌无效）" + suffix;
+  if (status === 429) return stage + "429（被限流，冷却 60 秒）" + suffix;
+  if (status === 404) return stage + "404（该档位无源）" + suffix;
+  return stage + "失败 HTTP " + status + suffix;
+}
 
 function captureDl74520Cookies(res) {
   try {
@@ -928,9 +968,10 @@ async function fetchDl74520Token(force) {
   if (dl74520Token && !force) return dl74520Token;
   if (dl74520TokenPromise && !force) return dl74520TokenPromise;
   dl74520TokenPromise = (async () => {
+    dl74520Stage = "74520 取令牌";
     try {
       const res = await axios.get(DL74520_BASE + "/", {
-        timeout: 6000,
+        timeout: 8000,
         headers: { "User-Agent": DL74520_UA },
         responseType: "text",
         withCredentials: true,
@@ -938,8 +979,14 @@ async function fetchDl74520Token(force) {
       captureDl74520Cookies(res);
       const html = typeof res.data === "string" ? res.data : JSON.stringify(res.data || "");
       const m = html.match(/name="x-client-token"\s+content="([^"]+)"/);
-      if (m && m[1]) dl74520Token = m[1];
-    } catch (e) {}
+      if (m && m[1]) { dl74520Token = m[1]; dl74520TokenNetFail = false; }
+      else dl74520LastError = "74520 首页没发访问令牌（上游可能改版）";
+    } catch (e) {
+      dl74520TokenNetFail = true;
+      dl74520LastError = dl74520Classify(e, "74520 取令牌");
+    } finally {
+      dl74520Stage = "";
+    }
     return dl74520Token;
   })();
   const t = await dl74520TokenPromise;
@@ -969,30 +1016,42 @@ function getDl74520Creds() {
 }
 
 async function dl74520Login() {
-  if (legCooling("dl74520")) return false;
+  if (legCooling("dl74520")) {
+    dl74520LastError = "74520 被限流冷却中（60 秒内不再打）";
+    return false;
+  }
   if (dl74520LoggedIn) return true;
   if (dl74520LoginPromise) return dl74520LoginPromise;
   dl74520LoginPromise = (async () => {
     const creds = getDl74520Creds();
-    if (!creds) return false;
+    if (!creds) {
+      dl74520LastError = "74520 未填账号（插件设置里填账号密码）";
+      return false;
+    }
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
+        dl74520Stage = "74520 登录";
+        const loginHeaders = await dl74520Headers(attempt > 0);
+        if (!dl74520Token && dl74520TokenNetFail) return false; // 首页不通，登录必 403，别覆盖网络诊断
         const res = await axios.post(
           DL74520_LOGIN,
           { account: creds.account, password: creds.password },
-          { timeout: 6000, headers: await dl74520Headers(attempt > 0), withCredentials: true }
+          { timeout: 8000, headers: loginHeaders, withCredentials: true }
         );
         captureDl74520Cookies(res);
         if (res && res.status === 200) {
           dl74520LoggedIn = true;
+          dl74520LastError = "";
           return true;
         }
+        dl74520LastError = "74520 登录失败 HTTP " + ((res && res.status) || "?");
         return false;
       } catch (e) {
         captureDl74520Cookies(e && e.response);
         // 429 限流：74520 腿冷却 60 秒，不再打
         if (httpStatusOf(e) === 429) {
           coolLeg("dl74520");
+          dl74520LastError = dl74520Classify(e, "74520 登录");
           return false;
         }
         // 403 = 访问令牌过期，刷新令牌重试一次；其余失败直接认输
@@ -1000,7 +1059,10 @@ async function dl74520Login() {
           dl74520Token = "";
           continue;
         }
+        dl74520LastError = dl74520Classify(e, "74520 登录");
         return false;
+      } finally {
+        dl74520Stage = "";
       }
     }
     return false;
@@ -1011,22 +1073,33 @@ async function dl74520Login() {
   return ok;
 }
 
-// 74520 解析：返回 {url, headers} 或 null（失败静默，不抛错）。
+// 74520 解析：返回 {url, headers} 或 null；失败原因记进 dl74520LastError
+// 透传给抛错信息（不再静默）。
 // platform: qqmusic / neteasemusic / kugou；quality: low/standard/high/super。
 // 注意：74520 解析返回的是整首直链（不给试听），不做 HEAD 验大小——
 // 酷狗 320mp3 档实际可能只给 128k 体积，HEAD 验大小会误判成试听。
+// 两档音质并行开火（2027-01-01）：旧版串行逐档试，网络慢时两档各耗
+// 一轮超时、竞速 deadline 先砍腿；并行后优先取首选档结果，次选兜底。
 async function resolveDl74520Url(platform, songId, quality, extra) {
-  if (legCooling("dl74520")) return null;
-  if (!getDl74520Creds()) return null;
+  if (legCooling("dl74520")) {
+    dl74520LastError = "74520 被限流冷却中（60 秒内不再打）";
+    return null;
+  }
+  if (!getDl74520Creds()) {
+    dl74520LastError = "74520 未填账号（插件设置里填账号密码）";
+    return null;
+  }
   const map = DL74520_QUALITY[platform] || DL74520_QUALITY.qqmusic;
   const keys = map[quality] || map.standard;
-  let tokenRetried = false;
-  let authRetried = false;
-  try {
-    if (!(await dl74520Login())) return null;
-    for (let i = 0; i < keys.length; i++) {
-      const q = keys[i];
+  if (!(await dl74520Login())) return null;
+
+  // 单档尝试：403 刷令牌重登重试一次，401 重登重试一次，429 冷却停打
+  async function attempt(q) {
+    let tokenRetried = false;
+    let authRetried = false;
+    for (;;) {
       try {
+        dl74520Stage = "74520 解析";
         const body = {
           platform,
           song_id: String(songId),
@@ -1038,49 +1111,55 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
         };
         // media_mid 必须是真 strMediaMid，等于 song_id 的是 songmid 冒充，不传（QQ 0.8.4 修复点）
         if (extra && extra.mediaMid && extra.mediaMid !== String(songId)) body.media_mid = extra.mediaMid;
-        const res = await axios.post(DL74520_RESOLVE, body, { timeout: 6000, headers: await dl74520Headers(false), withCredentials: true });
+        const res = await axios.post(DL74520_RESOLVE, body, { timeout: 8000, headers: await dl74520Headers(false), withCredentials: true });
         captureDl74520Cookies(res);
         const d = res && res.data;
         const inner = (d && d.data) || {};
         const url = inner.url || inner.audio_url || d.url || d.audio_url || "";
         if (url) return { url, headers: {} };
+        return { error: "74520 解析无直链（" + q + " 档上游没给源）" };
       } catch (e) {
         captureDl74520Cookies(e && e.response);
         const status = e && e.response && e.response.status;
-        // 429 限流：冷却 60 秒并停掉剩余档位，不加重限流
         if (status === 429) {
           coolLeg("dl74520");
-          return null;
+          return { error: dl74520Classify(e, "74520 解析") };
         }
-        // 403 访问令牌过期：刷新令牌并重登，重试当前档一次
         if (status === 403 && !tokenRetried) {
           tokenRetried = true;
           dl74520Token = "";
           dl74520LoggedIn = false;
-          if (await dl74520Login()) {
-            i--;
-            continue;
-          }
+          if (await dl74520Login()) continue;
+          return { error: dl74520LastError || dl74520Classify(e, "74520 解析") };
         }
-        // 档位 404 换下一档；401 会话过期重登后重试当前档一次
-        // （旧版 continue 跳过当前档，首选音质白白丢掉）
         if (status === 401 && !authRetried) {
           authRetried = true;
           dl74520LoggedIn = false;
-          if (await dl74520Login()) {
-            i--;
-            continue;
-          }
+          if (await dl74520Login()) continue;
+          return { error: dl74520LastError || dl74520Classify(e, "74520 解析") };
         }
+        return { error: dl74520Classify(e, "74520 解析") };
+      } finally {
+        dl74520Stage = "";
       }
     }
-  } catch (e) {}
+  }
+
+  const results = await Promise.all(keys.map((q) => attempt(q)));
+  for (const r of results) {
+    if (r && r.url) {
+      dl74520LastError = "";
+      return r;
+    }
+  }
+  // 诊断取首选档的失败原因（最能代表这首歌的真实卡点）
+  dl74520LastError = (results[0] && results[0].error) || "74520 解析失败（原因未知）";
   return null;
 }
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.4.10",
+  version: "0.4.11",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
@@ -1353,13 +1432,13 @@ module.exports = {
       });
 
       // T1：第一条验过是整首的胜出；全局 deadline 12s
-      const winner = await raceMediaLegs([weapiLeg, eapiLeg, haitangLeg, dlLeg], 12000);
+      const winner = await raceMediaLegs([weapiLeg, eapiLeg, haitangLeg, dlLeg], 20000);
       if (hedgeTimer) clearTimeout(hedgeTimer);
       if (winner && winner.url) {
         setCachedMediaUrl(cacheKey, winner);
         return winner;
       }
-      throw new Error("该歌曲暂无音源（可能需 VIP 或已下架）");
+      throw new Error("该歌曲暂无音源（可能需 VIP 或已下架）" + (dl74520Diag() ? "；" + dl74520Diag() : ""));
     })();
 
     mediaInflight.set(cacheKey, task);
