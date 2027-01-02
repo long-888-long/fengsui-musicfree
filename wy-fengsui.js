@@ -909,19 +909,28 @@ let dl74520Stage = "";
 let dl74520TokenNetFail = false; // 首页都连不上时别再打登录，诊断保留网络真因 // 当前进行阶段：取令牌/登录/解析；竞速 deadline 砍腿时报超时
 let dl74520FailSongId = "";
 let dl74520FailAt = 0;
+const dl74520DiagBySong = {}; // 按歌存诊断快照，下一首成功/登录成功不清
 // 桌面宿主吞抛错（adapter 只 console.warn、播放失败默认 500ms 自动跳歌、
 // 无 toast），诊断须留痕：记下失败歌 id，getLyric 首行带出，用户回点
 // 这首歌在歌词页就能看见真因；成功解析即清。
 function noteDl74520Failure(songId) {
   dl74520FailSongId = String(songId || "");
   dl74520FailAt = Date.now();
-  try { console.error("[风誰诊断] 播放失败：" + dl74520Diag()); } catch (e) {}
+  const d = dl74520Diag() || "74520 链未在时限内返回（卡在取令牌/登录/解析某阶段，网络慢或到 dl.74520.xyz 不通）";
+  if (dl74520FailSongId) dl74520DiagBySong[dl74520FailSongId] = { diag: d, at: dl74520FailAt };
+  try { console.error("[风誰诊断] 播放失败：" + d); } catch (e) {}
 }
 function dl74520LyricPrefix(songId) {
-  if (!dl74520FailSongId || String(songId || "") !== dl74520FailSongId) return "";
-  if (Date.now() - dl74520FailAt > 10 * 60 * 1000) return "";
-  const d = dl74520Diag();
-  return d ? "[00:00.00]风誰诊断（上次播放失败原因）：" + d + "\n" : "";
+  const rec = dl74520DiagBySong[String(songId || "")];
+  if (!rec || Date.now() - rec.at > 10 * 60 * 1000) return "";
+  return "[00:00.00]风誰诊断（上次播放失败原因）：" + rec.diag + "\n";
+}
+function dl74520IsDesktop() {
+  try {
+    if (typeof env !== "undefined" && env.os) return env.os !== "android";
+    if (typeof process !== "undefined" && process.platform) return process.platform !== "android";
+  } catch (e) {}
+  return false;
 }
 function dl74520Diag() {
   if (dl74520LastError) return dl74520LastError;
@@ -945,7 +954,7 @@ function dl74520Classify(e, stage) {
   if (code === "ECONNABORTED" || /timeout/i.test(msg)) {
     return stage + "超时（网络慢或到 dl.74520.xyz 不通）";
   }
-  if (!status) return stage + "网络不通（到 dl.74520.xyz 连不上）";
+  if (!status) return stage + "网络不通（到 dl.74520.xyz 连不上" + (code ? "，" + code : "") + "）";
   const serverMsg = dl74520ServerMsg(e);
   const suffix = serverMsg ? "：" + serverMsg : "";
   if (status === 401) return stage + "401（账号或密码错误/会话失效）" + suffix;
@@ -959,10 +968,14 @@ function captureDl74520Cookies(res) {
   try {
     const h = (res && res.headers) || {};
     const sc = h["set-cookie"] || h["Set-Cookie"];
-    // 只认数组形态（桌面 Node axios）：安卓 RN 若回合并字符串，宿主 Cookie 罐
-    // 本来就会自动带，手动捕获第一对再回传反而可能覆盖宿主罐丢其余 cookie。
-    if (!Array.isArray(sc)) return;
-    for (const line of sc) {
+    // 数组形态直接用；字符串形态仅桌面解析（安卓靠宿主罐，避免覆盖）。
+    let lines = sc;
+    if (typeof sc === "string") {
+      if (!dl74520IsDesktop()) return;
+      lines = sc.split(/,(?=\s*[^;=]+?=)/);
+    }
+    if (!Array.isArray(lines)) return;
+    for (const line of lines) {
       const pair = String(line).split(";")[0].trim();
       const eq = pair.indexOf("=");
       if (eq > 0) {
@@ -986,17 +999,30 @@ async function fetchDl74520Token(force) {
   dl74520TokenPromise = (async () => {
     dl74520Stage = "74520 取令牌";
     try {
-      const res = await axios.get(DL74520_BASE + "/", {
-        timeout: 8000,
-        headers: { "User-Agent": DL74520_UA },
-        responseType: "text",
-        withCredentials: true,
-      });
-      captureDl74520Cookies(res);
-      const html = typeof res.data === "string" ? res.data : JSON.stringify(res.data || "");
-      const m = html.match(/name="x-client-token"\s+content="([^"]+)"/);
-      if (m && m[1]) { dl74520Token = m[1]; dl74520TokenNetFail = false; }
-      else dl74520LastError = "74520 首页没发访问令牌（上游可能改版）";
+      // 桌面首试不设 UA（Electron/Node 默认头，浏览器能开而 App 连不上时
+      // 多为自定义 UA 被上游拦），失败再带 UA+Accept 重试；安卓顺序相反，
+      // 健康路径零额外请求，只在失败时多一次重试，不负优化。
+      const desktop = dl74520IsDesktop();
+      const variants = desktop
+        ? [{ headers: { Accept: "text/html" } }, { headers: { "User-Agent": DL74520_UA, Accept: "text/html" }, responseType: "text" }]
+        : [{ headers: { "User-Agent": DL74520_UA }, responseType: "text" }, { headers: { Accept: "text/html" } }];
+      let lastErr = null;
+      for (const v of variants) {
+        try {
+          const res = await axios.get(DL74520_BASE + "/", Object.assign({ timeout: 6000, withCredentials: true }, v));
+          captureDl74520Cookies(res);
+          const html = typeof res.data === "string" ? res.data : JSON.stringify(res.data || "");
+          const m = html.match(/name="x-client-token"\s+content="([^"]+)"/);
+          if (m && m[1]) { dl74520Token = m[1]; dl74520TokenNetFail = false; lastErr = null; break; }
+          lastErr = new Error("no-token");
+        } catch (e) { lastErr = e; }
+      }
+      if (!dl74520Token) {
+        dl74520TokenNetFail = !!(lastErr && !(lastErr.response && lastErr.response.status));
+        dl74520LastError = lastErr && lastErr.message === "no-token"
+          ? "74520 首页没发访问令牌（上游可能改版）"
+          : dl74520Classify(lastErr, "74520 取令牌");
+      }
     } catch (e) {
       dl74520TokenNetFail = true;
       dl74520LastError = dl74520Classify(e, "74520 取令牌");
@@ -1012,7 +1038,7 @@ async function fetchDl74520Token(force) {
 
 async function dl74520Headers(forceToken) {
   const token = await fetchDl74520Token(forceToken);
-  const headers = { "User-Agent": DL74520_UA, Referer: DL74520_BASE + "/" };
+  const headers = dl74520IsDesktop() ? { Referer: DL74520_BASE + "/" } : { "User-Agent": DL74520_UA, Referer: DL74520_BASE + "/" };
   if (token) headers["X-Client-Token"] = token;
   const cookie = dl74520CookieHeader();
   if (cookie) headers["Cookie"] = cookie;
@@ -1020,12 +1046,17 @@ async function dl74520Headers(forceToken) {
 }
 
 function getDl74520Creds() {
+  const unwrap = (v) => String((v && typeof v === "object" ? v.value : v) || "").trim();
   try {
-    if (typeof env !== "undefined" && env.getUserVariables) {
-      const vars = env.getUserVariables() || {};
-      const account = (vars.dl74520_account || "").trim();
-      const password = (vars.dl74520_password || "").trim();
-      if (account && password) return { account, password };
+    if (typeof env !== "undefined") {
+      const sources = [];
+      if (env.getUserVariables) sources.push(env.getUserVariables() || {});
+      if (env.userVariables) sources.push(env.userVariables || {});
+      for (const vars of sources) {
+        const account = unwrap(vars.dl74520_account);
+        const password = unwrap(vars.dl74520_password);
+        if (account && password) return { account, password };
+      }
     }
   } catch (e) {}
   return null;
@@ -1165,7 +1196,8 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
   for (const r of results) {
     if (r && r.url) {
       dl74520LastError = "";
-      dl74520FailSongId = "";
+      delete dl74520DiagBySong[String(songId)];
+      if (dl74520FailSongId === String(songId)) dl74520FailSongId = "";
       return r;
     }
   }
@@ -1176,7 +1208,7 @@ async function resolveDl74520Url(platform, songId, quality, extra) {
 
 module.exports = {
   platform: "风誰·网易云",
-  version: "0.4.12",
+  version: "0.4.13",
   author: "风誰",
   description: "风誰制作 · 网易云音乐二开专用版（官方直连优先 + 中转兜底，仅供个人使用）",
   primaryKey: ["id"],
